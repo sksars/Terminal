@@ -1485,7 +1485,7 @@ async function sendGlobalActionCommand(cmd, label = '') {
   const now = Date.now();
 
   const controlPayload = {
-    action: safeCmd,
+    action: 'KEY',
     key: safeCmd,
     status: 'pending',
     timestamp: now,
@@ -1493,20 +1493,18 @@ async function sendGlobalActionCommand(cmd, label = '') {
 
   const readout = document.getElementById('remote-screen-coord-readout');
   if (readout) {
-    readout.textContent = `CMD: ${safeCmd}`;
+    readout.textContent = `KEY: ${safeCmd}`;
   }
-  showPhoneToast(label ? `${label} Sent` : 'Command Sent', `${safeCmd} → /${cmdPath}`);
+  showPhoneToast(label ? `${label} Sent` : 'Key Sent', `KEY · ${safeCmd} → /${controlPath}`);
 
   try {
     await Promise.all([
       set(ref(rtdb, controlPath), controlPayload),
       pushCommandCapped(cmdKey, cmdPath, {
         command: safeCmd,
-        target: 'system',
-        action: safeCmd,
-        key: safeCmd,
-        status: 'pending',
-        payload: JSON.stringify({ action: safeCmd, key: safeCmd }),
+        target: 'screen',
+        ...controlPayload,
+        payload: JSON.stringify(controlPayload),
         timestampLabel: formatNowLabel(),
         createdAt: now,
       }),
