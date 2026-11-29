@@ -89,28 +89,6 @@ body {
   pointer-events: auto;
 }
 
-.dialpad-key {
-  min-height: 54px;
-  border-radius: 14px;
-  background: rgba(7, 20, 15, 0.85);
-  border: 1px solid rgba(16, 185, 129, 0.2);
-  color: #ecfdf5;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease;
-}
-
-.dialpad-key:hover {
-  background: rgba(16, 185, 129, 0.16);
-  border-color: rgba(16, 185, 129, 0.45);
-}
-
-.dialpad-key:active {
-  transform: scale(0.95);
-}
-
 button,
 [role="button"] {
   touch-action: manipulation;
