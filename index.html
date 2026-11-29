@@ -447,6 +447,9 @@ button:active:not(:disabled) {
               <button type="button" data-inspector-tab="permissions" class="inspector-tab px-3 py-1.5 text-xs font-mono-tabular font-medium rounded-md text-slate-400 hover:text-emerald-300 whitespace-nowrap cursor-pointer">
                 uid/permissions
               </button>
+              <button type="button" data-inspector-tab="internalAudio" class="inspector-tab px-3 py-1.5 text-xs font-mono-tabular font-medium rounded-md text-slate-400 hover:text-emerald-300 whitespace-nowrap cursor-pointer">
+                InternalAudio
+              </button>
             </div>
 
             <pre
@@ -578,9 +581,32 @@ const state = {
   inspectorTab: 'status',
   rootUnsub: null,
   deviceUnsub: null,
+  audioUnsub: null,
+  rawAudioNode: null,
+  soundEnabled: true,
+  audioNeedsGesture: false,
+  audioSessionPrimed: false,
+  seenAudioKeys: new Set(),
+  audioLastActiveAt: 0,
+  audioChunkCount: 0,
+  audioMeta: null,
+  audioCtx: null,
+  audioGainNode: null,
+  audioNextPlayTime: 0,
+  audioActiveSources: new Set(),
+  audioDecodeChain: Promise.resolve(),
   trimmingCommands: false,
   toastTimer: null,
 };
+
+const RESERVED_ROOT_COLLECTIONS = new Set([
+  'internalaudio',
+  'audio',
+  'audiostream',
+  'logs',
+  'config',
+  'metadata',
+]);
 
 // --- Utilities ---
 function esc(value) {
@@ -605,7 +631,7 @@ function clampFrameDelayMs(value) {
 function clampImageQuality(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 60;
-  return Math.max(10, Math.min(100, Math.round(num)));
+  return Math.max(2, Math.min(100, Math.round(num)));
 }
 
 function formatDuration(sec) {
@@ -1165,12 +1191,26 @@ function clearDeviceListener() {
     }
     state.deviceUnsub = null;
   }
+  if (state.audioUnsub) {
+    try {
+      state.audioUnsub();
+    } catch {
+      // Ignore
+    }
+    state.audioUnsub = null;
+  }
+  stopAudioPlayback();
 }
 
 function returnToUidList() {
   clearDeviceListener();
   state.activeUid = '';
   state.rawUidNode = null;
+  state.rawAudioNode = null;
+  state.seenAudioKeys.clear();
+  state.audioSessionPrimed = false;
+  state.audioChunkCount = 0;
+  state.audioMeta = null;
   state.status = null;
   state.calllog = [];
   state.messages = [];
@@ -1227,7 +1267,13 @@ function bootRtdbDirectory() {
         state.uidBasePath = hasDevicesWrapper ? 'devices' : '';
         const sourceMap = hasDevicesWrapper ? val.devices : val;
         state.devices = Object.entries(sourceMap)
-          .filter(([, node]) => node && typeof node === 'object')
+          .filter(([uid, node]) => {
+            if (!node || typeof node !== 'object') return false;
+            if (!hasDevicesWrapper && RESERVED_ROOT_COLLECTIONS.has(String(uid).toLowerCase())) {
+              return false;
+            }
+            return true;
+          })
           .map(([uid, node]) => {
             const st = normalizeStatusNode(uid, node);
             return {
@@ -1260,6 +1306,11 @@ function selectDeviceUid(deviceUid) {
 
   state.activeUid = deviceUid;
   state.rawUidNode = null;
+  state.rawAudioNode = null;
+  state.seenAudioKeys.clear();
+  state.audioSessionPrimed = false;
+  state.audioChunkCount = 0;
+  state.audioMeta = null;
   state.status = null;
   state.calllog = [];
   state.messages = [];
@@ -1324,6 +1375,9 @@ function selectDeviceUid(deviceUid) {
             state.screenImageQuality = clampImageQuality(rawQuality);
           }
         }
+        if (!state.rawAudioNode && (node?.InternalAudio || node?.internalAudio)) {
+          processInternalAudioSnapshot(node.InternalAudio || node.internalAudio);
+        }
         void trimExcessCommandsOnServer(deviceUid, node);
       } else {
         state.status = null;
@@ -1343,6 +1397,321 @@ function selectDeviceUid(deviceUid) {
       showErrorBanner(error.message || `Error listening to /${targetPath}`);
     }
   );
+
+  const audioPath = `InternalAudio/${deviceUid}`;
+  state.audioUnsub = onValue(
+    ref(rtdb, audioPath),
+    (snapshot) => {
+      state.rawAudioNode = snapshot.val();
+      processInternalAudioSnapshot(getEffectiveAudioMap());
+      const inspectorModal = document.getElementById('rtdb-inspector-modal');
+      if (inspectorModal && !inspectorModal.classList.contains('hidden') && state.inspectorTab === 'internalAudio') {
+        renderDeviceOverviewAndInspector();
+      }
+    },
+    (error) => {
+      handleRtdbError(error, OperationType.GET, `/${audioPath}`);
+    }
+  );
+}
+
+// --- Live InternalAudio Web Audio Player ---
+function getEffectiveAudioMap() {
+  if (state.rawAudioNode && typeof state.rawAudioNode === 'object') {
+    return state.rawAudioNode;
+  }
+  const fallback = state.rawUidNode?.InternalAudio || state.rawUidNode?.internalAudio;
+  return fallback && typeof fallback === 'object' ? fallback : null;
+}
+
+function getSoundToggleVisuals() {
+  const isActive = state.soundEnabled && Date.now() - state.audioLastActiveAt < 2800;
+  if (!state.soundEnabled) {
+    return {
+      text: '🔇',
+      title: 'Sound muted (tap to unmute InternalAudio)',
+      cls: 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white',
+    };
+  }
+  if (state.audioNeedsGesture) {
+    return {
+      text: '🔇 Tap',
+      title: 'Tap to unlock browser audio playback',
+      cls: 'bg-amber-500/20 border-amber-400/50 text-amber-300 hover:bg-amber-500/30',
+    };
+  }
+  if (isActive) {
+    return {
+      text: '🔊 Live',
+      title: 'InternalAudio playing with screen (tap to mute)',
+      cls: 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30',
+    };
+  }
+  return {
+    text: '🔊',
+    title: 'InternalAudio enabled (tap to mute)',
+    cls: 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25',
+  };
+}
+
+function updateAudioButtonDom() {
+  const btn = document.getElementById('btn-screen-sound-toggle');
+  if (!btn) return;
+  const v = getSoundToggleVisuals();
+  btn.textContent = v.text;
+  btn.title = v.title;
+  btn.className = `px-1.5 py-1 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${v.cls}`;
+}
+
+function getOrCreateAudioContext() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!state.audioCtx || state.audioCtx.state === 'closed') {
+    try {
+      state.audioCtx = new AudioCtx({ latencyHint: 'interactive' });
+      state.audioGainNode = state.audioCtx.createGain();
+      state.audioGainNode.gain.value = 1;
+      state.audioGainNode.connect(state.audioCtx.destination);
+      state.audioNextPlayTime = 0;
+    } catch {
+      return null;
+    }
+  }
+  return state.audioCtx;
+}
+
+function stopAudioPlayback() {
+  for (const src of state.audioActiveSources) {
+    try {
+      src.onended = null;
+      src.stop();
+      src.disconnect();
+    } catch {
+      // Ignore already-stopped nodes
+    }
+  }
+  state.audioActiveSources.clear();
+  state.audioNextPlayTime = 0;
+  state.audioSessionPrimed = false;
+  state.audioLastActiveAt = 0;
+  updateAudioButtonDom();
+}
+
+function unlockScreenAudioContext(reprocess = false) {
+  if (!state.soundEnabled) return;
+  const ctx = getOrCreateAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx
+      .resume()
+      .then(() => {
+        state.audioNeedsGesture = false;
+        updateAudioButtonDom();
+        if (reprocess || state.screen === 'screen') {
+          processInternalAudioSnapshot(getEffectiveAudioMap());
+        }
+      })
+      .catch(() => {
+        state.audioNeedsGesture = true;
+        updateAudioButtonDom();
+      });
+  } else {
+    state.audioNeedsGesture = false;
+    updateAudioButtonDom();
+    if (reprocess && state.screen === 'screen') {
+      processInternalAudioSnapshot(getEffectiveAudioMap());
+    }
+  }
+}
+
+function decodeBase64ToBytes(rawB64) {
+  if (typeof rawB64 !== 'string') return null;
+  const cleanB64 = rawB64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  if (cleanB64.length < 4) return null;
+  try {
+    const binary = atob(cleanB64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function buildPcmAudioBuffer(ctx, bytes, format, sampleRate, channels) {
+  const safeChannels = Math.max(1, Math.min(2, Math.round(Number(channels) || 2)));
+  const safeRate = Math.max(8000, Math.min(96000, Math.round(Number(sampleRate) || 44100)));
+  const fmt = String(format || 'pcm_s16le').toLowerCase();
+
+  if (fmt === 'pcm_f32le' || fmt === 'float32' || fmt === 'f32le') {
+    const totalFloats = Math.floor(bytes.byteLength / 4);
+    const frameCount = Math.floor(totalFloats / safeChannels);
+    if (frameCount <= 0) return null;
+    const buf = ctx.createBuffer(safeChannels, frameCount, safeRate);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let ch = 0; ch < safeChannels; ch += 1) {
+      const channelData = buf.getChannelData(ch);
+      for (let i = 0; i < frameCount; i += 1) {
+        const offset = (i * safeChannels + ch) * 4;
+        channelData[i] = Math.max(-1, Math.min(1, view.getFloat32(offset, true)));
+      }
+    }
+    return buf;
+  }
+
+  if (fmt === 'pcm_u8' || fmt === 'uint8' || fmt === 'u8') {
+    const frameCount = Math.floor(bytes.byteLength / safeChannels);
+    if (frameCount <= 0) return null;
+    const buf = ctx.createBuffer(safeChannels, frameCount, safeRate);
+    for (let ch = 0; ch < safeChannels; ch += 1) {
+      const channelData = buf.getChannelData(ch);
+      for (let i = 0; i < frameCount; i += 1) {
+        channelData[i] = (bytes[i * safeChannels + ch] - 128) / 128;
+      }
+    }
+    return buf;
+  }
+
+  // Default: pcm_s16le (16-bit signed little-endian PCM)
+  const totalSamples = Math.floor(bytes.byteLength / 2);
+  const frameCount = Math.floor(totalSamples / safeChannels);
+  if (frameCount <= 0) return null;
+  const buf = ctx.createBuffer(safeChannels, frameCount, safeRate);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let ch = 0; ch < safeChannels; ch += 1) {
+    const channelData = buf.getChannelData(ch);
+    for (let i = 0; i < frameCount; i += 1) {
+      const offset = (i * safeChannels + ch) * 2;
+      const sample = view.getInt16(offset, true);
+      channelData[i] = sample < 0 ? sample / 32768 : sample / 32767;
+    }
+  }
+  return buf;
+}
+
+function scheduleAudioBuffer(ctx, audioBuffer) {
+  if (!audioBuffer || state.screen !== 'screen' || !state.soundEnabled || !state.activeUid) return;
+  if (ctx.state !== 'running') {
+    state.audioNeedsGesture = true;
+    updateAudioButtonDom();
+    return;
+  }
+  const now = ctx.currentTime;
+  if (state.audioNextPlayTime < now || state.audioNextPlayTime - now > 0.65) {
+    state.audioNextPlayTime = now + 0.035;
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = audioBuffer;
+  src.connect(state.audioGainNode || ctx.destination);
+  state.audioActiveSources.add(src);
+  src.onended = () => {
+    state.audioActiveSources.delete(src);
+    try {
+      src.disconnect();
+    } catch {
+      // Ignore
+    }
+  };
+  try {
+    src.start(state.audioNextPlayTime);
+    state.audioNextPlayTime += audioBuffer.duration;
+  } catch {
+    state.audioActiveSources.delete(src);
+  }
+}
+
+function processInternalAudioSnapshot(audioMap) {
+  if (!state.activeUid || state.screen !== 'screen' || !state.soundEnabled) return;
+  if (!audioMap || typeof audioMap !== 'object') return;
+
+  const entries = Object.entries(audioMap)
+    .filter(([, item]) => item && typeof item === 'object' && typeof item.base64 === 'string' && item.base64.trim().length > 0)
+    .map(([id, item]) => ({
+      id,
+      base64: item.base64,
+      format: String(item.format || 'pcm_s16le').toLowerCase(),
+      sampleRate: Number(item.sampleRate) || 44100,
+      channels: Number(item.channels) || 2,
+      timestamp: Number(item.timestamp) || 0,
+    }))
+    .sort((a, b) => (a.timestamp !== b.timestamp ? a.timestamp - b.timestamp : a.id.localeCompare(b.id)));
+
+  if (entries.length === 0) return;
+
+  let unseen = entries.filter((chunk) => !state.seenAudioKeys.has(chunk.id));
+  if (unseen.length === 0) return;
+
+  if (!state.audioSessionPrimed) {
+    state.audioSessionPrimed = true;
+    if (unseen.length > 3) {
+      const skipped = unseen.slice(0, unseen.length - 3);
+      for (const item of skipped) state.seenAudioKeys.add(item.id);
+      unseen = unseen.slice(-3);
+    }
+  }
+
+  const ctx = getOrCreateAudioContext();
+  if (!ctx) return;
+
+  if (ctx.state === 'suspended') {
+    state.audioNeedsGesture = true;
+    updateAudioButtonDom();
+    ctx
+      .resume()
+      .then(() => {
+        state.audioNeedsGesture = false;
+        updateAudioButtonDom();
+        if (state.screen === 'screen' && state.soundEnabled) {
+          processInternalAudioSnapshot(getEffectiveAudioMap());
+        }
+      })
+      .catch(() => {
+        state.audioNeedsGesture = true;
+        updateAudioButtonDom();
+      });
+    return;
+  }
+
+  state.audioNeedsGesture = false;
+
+  for (const chunk of unseen) {
+    state.seenAudioKeys.add(chunk.id);
+    if (state.seenAudioKeys.size > 300) {
+      const oldestKey = state.seenAudioKeys.values().next().value;
+      if (oldestKey !== undefined) state.seenAudioKeys.delete(oldestKey);
+    }
+
+    const bytes = decodeBase64ToBytes(chunk.base64);
+    if (!bytes) continue;
+
+    state.audioChunkCount += 1;
+    state.audioLastActiveAt = Date.now();
+    state.audioMeta = {
+      format: chunk.format,
+      sampleRate: chunk.sampleRate,
+      channels: chunk.channels,
+      timestamp: chunk.timestamp,
+    };
+
+    const isPcm = !chunk.format || chunk.format.startsWith('pcm') || chunk.format === 's16le' || chunk.format === 'f32le' || chunk.format === 'u8';
+    if (isPcm) {
+      const buf = buildPcmAudioBuffer(ctx, bytes, chunk.format, chunk.sampleRate, chunk.channels);
+      scheduleAudioBuffer(ctx, buf);
+    } else {
+      const copyBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      state.audioDecodeChain = state.audioDecodeChain
+        .then(() => ctx.decodeAudioData(copyBuf))
+        .then((decoded) => scheduleAudioBuffer(ctx, decoded))
+        .catch(() => {
+          // Ignore malformed encoded chunk
+        });
+    }
+  }
+
+  updateAudioButtonDom();
 }
 
 // --- RTDB Helpers ---
@@ -1808,6 +2177,9 @@ async function sendCastStepCommand(step) {
     };
     state.castStep = 'started';
     toastTitle = 'Cast Start Sent';
+    if (state.soundEnabled) {
+      unlockScreenAudioContext(true);
+    }
   } else if (step === 'stop') {
     commandName = 'STOP_SCREEN_STREAM';
     controlPayload = {
@@ -1817,6 +2189,7 @@ async function sendCastStepCommand(step) {
     };
     state.castStep = 'stopped';
     toastTitle = 'Cast Stop Sent';
+    stopAudioPlayback();
   } else {
     state.castStep = 'allowed';
   }
@@ -1943,10 +2316,17 @@ function navigateTo(nextScreen) {
     state.screenHistory.push(state.screen);
     if (state.screenHistory.length > 15) state.screenHistory.shift();
   }
+  if (state.screen === 'screen' && nextScreen !== 'screen') {
+    stopAudioPlayback();
+  }
   state.screen = nextScreen;
   state.shadeOpen = false;
   renderPhoneStatusBarAndShade();
   renderPhoneScreen();
+  if (nextScreen === 'screen' && state.soundEnabled) {
+    unlockScreenAudioContext(true);
+    processInternalAudioSnapshot(getEffectiveAudioMap());
+  }
 }
 
 function goBack() {
@@ -1961,8 +2341,16 @@ function goBack() {
     return;
   }
   const prev = state.screenHistory.pop();
-  state.screen = prev || 'home';
+  const nextScreen = prev || 'home';
+  if (state.screen === 'screen' && nextScreen !== 'screen') {
+    stopAudioPlayback();
+  }
+  state.screen = nextScreen;
   renderPhoneScreen();
+  if (nextScreen === 'screen' && state.soundEnabled) {
+    unlockScreenAudioContext(true);
+    processInternalAudioSnapshot(getEffectiveAudioMap());
+  }
 }
 
 // --- Rendering ---
@@ -2926,6 +3314,15 @@ function renderLiveScreenView() {
           </div>
           <button
             type="button"
+            id="btn-screen-sound-toggle"
+            data-action="toggle-screen-sound"
+            class="px-1.5 py-1 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${getSoundToggleVisuals().cls}"
+            title="${esc(getSoundToggleVisuals().title)}"
+          >
+            ${esc(getSoundToggleVisuals().text)}
+          </button>
+          <button
+            type="button"
             data-send-upload-cmd="CAPTURE_SCREEN"
             data-upload-target="screen"
             class="px-2 py-1 text-[10px] sm:text-[11px] font-mono-tabular font-semibold bg-cyan-500/15 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25 rounded-lg cursor-pointer"
@@ -3026,9 +3423,9 @@ function renderLiveScreenView() {
             id="input-screen-quality"
             name="imageQuality"
             type="number"
-            min="10"
+            min="2"
             max="100"
-            step="5"
+            step="1"
             value="${esc(state.screenImageQuality)}"
             class="w-[52px] sm:w-[60px] min-w-0 h-6 px-1.5 text-[11px] bg-[#040a07] border border-emerald-500/25 focus:border-emerald-400 focus:outline-none rounded-md text-white"
           />
@@ -3494,6 +3891,7 @@ function renderPhoneScreen() {
       }
       updateCastFlowButtonsDom();
       syncScreenFrameInputsDom();
+      updateAudioButtonDom();
       if (!state.swipeTrail?.active) {
         if (state.swipeTrail) {
           renderSwipeTrailLayer(state.swipeTrail);
@@ -3572,6 +3970,27 @@ function renderDeviceOverviewAndInspector() {
     jsonEl.textContent = state.activeUid
       ? JSON.stringify(state.permissions || {}, null, 2)
       : 'Select a device UID to inspect Realtime Database nodes.';
+  } else if (tab === 'internalAudio') {
+    pathEl.textContent = state.activeUid ? `InternalAudio/${state.activeUid}` : 'InternalAudio/{uid}';
+    const audioMap = getEffectiveAudioMap();
+    if (!state.activeUid) {
+      jsonEl.textContent = 'Select a device UID to inspect Realtime Database nodes.';
+    } else if (!audioMap) {
+      jsonEl.textContent = 'null';
+    } else {
+      const preview = {};
+      for (const [k, v] of Object.entries(audioMap)) {
+        if (v && typeof v === 'object') {
+          preview[k] = {
+            ...v,
+            base64: typeof v.base64 === 'string' ? `${v.base64.slice(0, 64)}... (${v.base64.length} chars)` : v.base64,
+          };
+        } else {
+          preview[k] = v;
+        }
+      }
+      jsonEl.textContent = JSON.stringify(preview, null, 2);
+    }
   } else {
     pathEl.textContent = `${uidDisplay}/${tab}`;
     const listMap = {
@@ -3678,10 +4097,30 @@ function wireStaticListeners() {
   const viewport = document.getElementById('phone-viewport');
   if (viewport) {
     viewport.addEventListener('click', async (e) => {
+      if (state.screen === 'screen' && state.soundEnabled && state.audioNeedsGesture) {
+        unlockScreenAudioContext(true);
+      }
       const target = e.target.closest('button, [data-action], [data-nav]');
       if (!target) return;
 
       const action = target.getAttribute('data-action');
+      if (action === 'toggle-screen-sound') {
+        if (state.soundEnabled && state.audioNeedsGesture) {
+          unlockScreenAudioContext(true);
+          return;
+        }
+        state.soundEnabled = !state.soundEnabled;
+        if (state.soundEnabled) {
+          state.audioSessionPrimed = false;
+          unlockScreenAudioContext(true);
+          showPhoneToast('Internal Audio On', state.activeUid ? `InternalAudio/${state.activeUid}` : 'Enabled');
+        } else {
+          stopAudioPlayback();
+          showPhoneToast('Internal Audio Muted', 'Tap speaker icon to resume');
+        }
+        updateAudioButtonDom();
+        return;
+      }
       if (action === 'close-thread') {
         state.activeThreadPhone = null;
         return renderPhoneScreen();
