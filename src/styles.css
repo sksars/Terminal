@@ -5,8 +5,8 @@
 
 body {
   font-family: var(--font-sans);
-  background-color: #050a08;
-  color: #e2e8f0;
+  background-color: #090b10;
+  color: #f1f5f9;
   margin: 0;
   -webkit-font-smoothing: antialiased;
 }
@@ -20,12 +20,12 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Full-Screen Smartphone Emulator Chassis */
+/* Full-Screen Remote Device Shell */
 .phone-chassis {
   position: relative;
   width: 100%;
   height: 100%;
-  background: #040907;
+  background: #090b10;
   padding: 0;
   user-select: none;
   display: flex;
@@ -37,27 +37,32 @@ body {
   position: relative;
   width: 100%;
   height: 100%;
-  background: #040907;
+  background: #090b10;
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .phone-wallpaper {
-  background-color: #040907;
+  background-color: #090b10;
   background-image:
-    radial-gradient(circle at 20% 15%, rgba(16, 185, 129, 0.16) 0%, transparent 50%),
-    radial-gradient(circle at 80% 85%, rgba(6, 182, 212, 0.1) 0%, transparent 50%),
-    linear-gradient(rgba(16, 185, 129, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(16, 185, 129, 0.045) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+    radial-gradient(circle at 15% 12%, rgba(59, 130, 246, 0.13) 0%, transparent 48%),
+    radial-gradient(circle at 85% 88%, rgba(14, 165, 233, 0.08) 0%, transparent 48%);
 }
 
 .phone-viewport-inner > * {
   width: 100%;
-  max-width: 720px;
+  max-width: 640px;
   margin-left: auto;
   margin-right: auto;
+}
+
+.phone-viewport-inner.full-display-active > * {
+  max-width: none;
+}
+
+.screen-stage-area {
+  container-type: size;
 }
 
 .phone-scroll::-webkit-scrollbar {
@@ -69,7 +74,7 @@ body {
 }
 
 .phone-scroll::-webkit-scrollbar-thumb {
-  background: rgba(16, 185, 129, 0.3);
+  background: rgba(148, 163, 184, 0.25);
   border-radius: 9999px;
 }
 
@@ -108,7 +113,7 @@ button:active:not(:disabled) {
   pointer-events: none;
   transform: translate3d(-50%, -50%, 0);
   will-change: transform, left, top;
-  box-shadow: 0 0 12px rgba(16, 185, 129, 0.75);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
 }
 
 .tap-dot-ring {

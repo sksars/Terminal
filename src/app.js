@@ -8,6 +8,7 @@ import {
 } from 'firebase/database';
 import {
   getRtdb,
+  getActiveRtdbUrl,
   OperationType,
   handleRtdbError,
 } from './firebase.js';
@@ -17,6 +18,7 @@ function formatNowLabel() {
 }
 
 const MAX_COMMAND_QUEUE = 5;
+const APP_PASSCODE = '2580';
 
 const GLOBAL_ACTION_COMMANDS = [
   { cmd: 'HOME', label: 'Home Screen', shortLabel: 'Home' },
@@ -33,11 +35,22 @@ const GLOBAL_ACTION_COMMANDS = [
 
 // --- Application State ---
 const state = {
-  loadingDevices: true,
+  unlocked: false,
+  loadingDevices: false,
+  directoryLoadPercent: 0,
+  directoryLoadLabel: 'Loading device list...',
   rtdbError: '',
   devices: [],
+  confirmDeleteUid: '',
+  deletingUid: '',
   uidBasePath: '',
   activeUid: '',
+  deviceLoading: false,
+  deviceLoadPercent: 0,
+  deviceLoadLabel: '',
+  deviceLoadToken: 0,
+  deviceLoadAbortController: null,
+  deviceLoadFallbackTimer: null,
   rawUidNode: null,
   status: null,
   calllog: [],
@@ -48,7 +61,6 @@ const state = {
   screenData: null,
   screenControl: null,
   permissions: null,
-  screenControlMode: 'tap', // tap | swipe
   screenSizeMode: 'normal', // mini | normal | max
   castStep: 'idle', // idle | allowed | started | stopped
   screenFrameDelayMs: 350,
@@ -72,7 +84,11 @@ const state = {
   appCategory: 'All',
   inspectorTab: 'status',
   rootUnsub: null,
+  rootStatusUnsubs: [],
+  directoryBootToken: 0,
+  directoryRefreshTimer: null,
   deviceUnsub: null,
+  deviceChildUnsubs: [],
   audioUnsub: null,
   rawAudioNode: null,
   soundEnabled: true,
@@ -89,6 +105,7 @@ const state = {
   audioDecodeChain: Promise.resolve(),
   trimmingCommands: false,
   toastTimer: null,
+  screenStatusFlashTimer: null,
 };
 
 const RESERVED_ROOT_COLLECTIONS = new Set([
@@ -149,6 +166,29 @@ function hideErrorBanner() {
 
 function showPhoneToast(title, subtitle) {
   const toastEl = document.getElementById('phone-toast');
+  if (state.screen === 'screen') {
+    if (toastEl) toastEl.classList.add('hidden');
+    const sub = document.getElementById('remote-screen-subtitle');
+    if (sub) {
+      sub.textContent = subtitle ? `${title} · ${subtitle}` : title;
+      sub.classList.remove('text-slate-400');
+      sub.classList.add('text-sky-300');
+      if (state.screenStatusFlashTimer) clearTimeout(state.screenStatusFlashTimer);
+      state.screenStatusFlashTimer = setTimeout(() => {
+        state.screenStatusFlashTimer = null;
+        const el = document.getElementById('remote-screen-subtitle');
+        if (!el) return;
+        const updatedText = state.screenData?.updatedAt
+          ? new Date(Number(state.screenData.updatedAt)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+          : 'Waiting';
+        el.textContent = `${devicePath(state.activeUid, 'screen')} · ${updatedText}`;
+        el.classList.remove('text-sky-300');
+        el.classList.add('text-slate-400');
+      }, 1800);
+    }
+    return;
+  }
+
   if (!toastEl) return;
   toastEl.innerHTML = `
     <div class="flex items-start justify-between gap-2">
@@ -163,7 +203,7 @@ function showPhoneToast(title, subtitle) {
   if (state.toastTimer) clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
     toastEl.classList.add('hidden');
-  }, 3200);
+  }, 2200);
 }
 
 // Normalize RTDB map or array into [{ id, ... }]
@@ -664,6 +704,11 @@ setInterval(updateClocks, 15000);
 
 // --- Realtime Database Subscription Lifecycle ---
 function clearRootListener() {
+  state.directoryBootToken += 1;
+  if (state.directoryRefreshTimer) {
+    clearTimeout(state.directoryRefreshTimer);
+    state.directoryRefreshTimer = null;
+  }
   if (state.rootUnsub) {
     try {
       state.rootUnsub();
@@ -672,9 +717,32 @@ function clearRootListener() {
     }
     state.rootUnsub = null;
   }
+  if (Array.isArray(state.rootStatusUnsubs) && state.rootStatusUnsubs.length > 0) {
+    for (const unsub of state.rootStatusUnsubs) {
+      try {
+        unsub();
+      } catch {
+        // Ignore
+      }
+    }
+    state.rootStatusUnsubs = [];
+  }
 }
 
 function clearDeviceListener() {
+  state.deviceLoadToken += 1;
+  if (state.deviceLoadAbortController) {
+    try {
+      state.deviceLoadAbortController.abort();
+    } catch {
+      // Ignore
+    }
+    state.deviceLoadAbortController = null;
+  }
+  if (state.deviceLoadFallbackTimer) {
+    clearInterval(state.deviceLoadFallbackTimer);
+    state.deviceLoadFallbackTimer = null;
+  }
   if (state.deviceUnsub) {
     try {
       state.deviceUnsub();
@@ -682,6 +750,16 @@ function clearDeviceListener() {
       // Ignore
     }
     state.deviceUnsub = null;
+  }
+  if (Array.isArray(state.deviceChildUnsubs) && state.deviceChildUnsubs.length > 0) {
+    for (const unsub of state.deviceChildUnsubs) {
+      try {
+        unsub();
+      } catch {
+        // Ignore
+      }
+    }
+    state.deviceChildUnsubs = [];
   }
   if (state.audioUnsub) {
     try {
@@ -697,6 +775,9 @@ function clearDeviceListener() {
 function returnToUidList() {
   clearDeviceListener();
   state.activeUid = '';
+  state.deviceLoading = false;
+  state.deviceLoadPercent = 0;
+  state.deviceLoadLabel = '';
   state.rawUidNode = null;
   state.rawAudioNode = null;
   state.seenAudioKeys.clear();
@@ -728,21 +809,283 @@ function returnToUidList() {
   state.screen = 'home';
   document.getElementById('rtdb-inspector-modal')?.classList.add('hidden');
   renderAll();
+  if (state.unlocked) {
+    void refreshDirectoryKeysOnly();
+  }
 }
 
-function bootRtdbDirectory() {
-  clearRootListener();
-  clearDeviceListener();
-  state.loadingDevices = true;
-  state.rtdbError = '';
-  renderAll();
+async function fetchRtdbShallow(path = '', timeoutMs = 6000, externalSignal = null) {
+  const baseUrl = String(getActiveRtdbUrl() || '').replace(/\/+$/, '');
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  const url = `${baseUrl}${clean ? `/${clean}` : ''}.json?shallow=true`;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+  }
+}
 
+async function fetchRtdbJsonWithProgress(path, externalSignal = null, onRatio = null, timeoutMs = 15000) {
+  const baseUrl = String(getActiveRtdbUrl() || '').replace(/\/+$/, '');
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  const url = `${baseUrl}${clean ? `/${clean}` : ''}.json`;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const data = await res.json();
+      if (onRatio) onRatio(1);
+      return data;
+    }
+
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let received = 0;
+    let jsonText = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        received += value.byteLength;
+        jsonText += decoder.decode(value, { stream: true });
+        if (onRatio) {
+          if (contentLength > 0) {
+            onRatio(Math.min(0.98, received / contentLength));
+          } else {
+            onRatio(Math.min(0.9, 1 - 1 / (1 + received / 16384)));
+          }
+        }
+      }
+    }
+    jsonText += decoder.decode();
+    if (onRatio) onRatio(1);
+    return jsonText ? JSON.parse(jsonText) : null;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function fetchRtdbScalarJson(path, timeoutMs = 3500) {
+  const baseUrl = String(getActiveRtdbUrl() || '').replace(/\/+$/, '');
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  const url = `${baseUrl}/${clean}.json`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) return undefined;
+    return await res.json();
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchDeviceNameLight(uid) {
+  const nameKeys = ['deviceName', 'device_name', 'name', 'model'];
+  const directStatusName = await fetchRtdbScalarJson(devicePath(uid, 'status/deviceName'));
+  if (typeof directStatusName === 'string' && directStatusName.trim()) {
+    return directStatusName.trim();
+  }
+
+  try {
+    const statusKeys = await fetchRtdbShallow(devicePath(uid, 'status'), 3500);
+    if (statusKeys && typeof statusKeys === 'object') {
+      for (const k of nameKeys) {
+        if (k in statusKeys) {
+          const val = await fetchRtdbScalarJson(devicePath(uid, `status/${k}`));
+          if (typeof val === 'string' && val.trim()) return val.trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore shallow status check errors
+  }
+
+  try {
+    const rootUidKeys = await fetchRtdbShallow(devicePath(uid), 3500);
+    if (rootUidKeys && typeof rootUidKeys === 'object') {
+      for (const k of nameKeys) {
+        if (k in rootUidKeys) {
+          const val = await fetchRtdbScalarJson(devicePath(uid, k));
+          if (typeof val === 'string' && val.trim()) return val.trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore shallow uid check errors
+  }
+
+  return uid;
+}
+
+function updateDirectoryLoadingDom() {
+  const pct = Math.max(0, Math.min(100, Math.round(state.directoryLoadPercent || 0)));
+  const pctEl = document.getElementById('directory-load-percent');
+  const barEl = document.getElementById('directory-load-bar');
+  const labelEl = document.getElementById('directory-load-label');
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  if (barEl) barEl.style.width = `${pct}%`;
+  if (labelEl) labelEl.textContent = state.directoryLoadLabel || 'Loading device list...';
+}
+
+function updateDeviceLoadingDom() {
+  const pct = Math.max(0, Math.min(100, Math.round(state.deviceLoadPercent || 0)));
+  const pctEl = document.getElementById('device-load-percent');
+  const barEl = document.getElementById('device-load-bar');
+  const labelEl = document.getElementById('device-load-label');
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  if (barEl) barEl.style.width = `${pct}%`;
+  if (labelEl) labelEl.textContent = state.deviceLoadLabel || 'Loading device...';
+}
+
+async function resolveShallowDeviceDirectory(onStep = null) {
+  if (onStep) onStep(22, 'Reading device UID list...');
+  let rootKeys = null;
+  try {
+    rootKeys = await fetchRtdbShallow('');
+  } catch {
+    // If root `/` is restricted by rules, try `/devices` directly with ?shallow=true
+    if (onStep) onStep(55, 'Checking devices node...');
+    const directDevices = await fetchRtdbShallow('devices');
+    if (!directDevices || typeof directDevices !== 'object') {
+      return { basePath: 'devices', uids: [] };
+    }
+    const uids = Object.keys(directDevices)
+      .filter((uid) => Boolean(directDevices[uid]))
+      .sort((a, b) => a.localeCompare(b));
+    return { basePath: 'devices', uids };
+  }
+
+  if (!rootKeys || typeof rootKeys !== 'object') {
+    if (onStep) onStep(95, 'Finalizing device list...');
+    return { basePath: '', uids: [] };
+  }
+
+  let hasDevicesWrapper = false;
+  let sourceMap = rootKeys;
+
+  if (rootKeys.devices) {
+    if (onStep) onStep(62, 'Checking devices directory...');
+    const devicesKeys = await fetchRtdbShallow('devices');
+    if (
+      devicesKeys &&
+      typeof devicesKeys === 'object' &&
+      !devicesKeys.status &&
+      !devicesKeys.calllog &&
+      !devicesKeys.messages &&
+      !devicesKeys.screen &&
+      !devicesKeys.apps
+    ) {
+      hasDevicesWrapper = true;
+      sourceMap = devicesKeys;
+    }
+  }
+
+  if (onStep) onStep(90, 'Preparing device list...');
+  const basePath = hasDevicesWrapper ? 'devices' : '';
+  const uids = Object.keys(sourceMap)
+    .filter((uid) => {
+      if (!hasDevicesWrapper && RESERVED_ROOT_COLLECTIONS.has(String(uid).toLowerCase())) {
+        return false;
+      }
+      return Boolean(sourceMap[uid]);
+    })
+    .sort((a, b) => a.localeCompare(b));
+
+  return { basePath, uids };
+}
+
+function scheduleDirectoryRefresh(token) {
+  if (state.directoryRefreshTimer) {
+    clearTimeout(state.directoryRefreshTimer);
+  }
+  state.directoryRefreshTimer = setTimeout(() => {
+    if (token !== state.directoryBootToken || !state.unlocked) return;
+    if (!state.activeUid) {
+      void refreshDirectoryKeysOnly();
+    } else {
+      scheduleDirectoryRefresh(token);
+    }
+  }, 15000);
+}
+
+async function refreshDirectoryKeysOnly() {
+  if (!state.unlocked) return;
+  const token = state.directoryBootToken;
+  try {
+    const { basePath, uids } = await resolveShallowDeviceDirectory();
+    if (token !== state.directoryBootToken || !state.unlocked) return;
+    const prevById = new Map(state.devices.map((d) => [d.id, d]));
+    const prevIds = new Set(prevById.keys());
+    const changedList =
+      state.uidBasePath !== basePath ||
+      uids.length !== prevIds.size ||
+      uids.some((id) => !prevIds.has(id));
+
+    state.uidBasePath = basePath;
+    if (changedList) {
+      const nextDevices = uids.map((uid) => prevById.get(uid) || { id: uid, deviceName: uid });
+      state.devices = nextDevices;
+      renderDeviceUidList();
+
+      const addedUids = uids.filter((uid) => !prevById.has(uid));
+      if (addedUids.length > 0) {
+        await Promise.all(
+          addedUids.map(async (uid) => {
+            const devName = await fetchDeviceNameLight(uid);
+            if (token !== state.directoryBootToken || !state.unlocked) return;
+            const entry = state.devices.find((d) => d.id === uid);
+            if (entry) entry.deviceName = devName || uid;
+          })
+        );
+        if (token === state.directoryBootToken && !state.activeUid && state.unlocked) {
+          renderDeviceUidList();
+        }
+      }
+    }
+    scheduleDirectoryRefresh(token);
+  } catch {
+    scheduleDirectoryRefresh(token);
+  }
+}
+
+function bootRtdbDirectoryLegacyFullRoot() {
   const rtdb = getRtdb();
   const rootRef = ref(rtdb, '/');
+  state.directoryLoadPercent = 45;
+  state.directoryLoadLabel = 'Reading device list...';
+  updateDirectoryLoadingDom();
 
   state.rootUnsub = onValue(
     rootRef,
     (snapshot) => {
+      state.directoryLoadPercent = 100;
       state.loadingDevices = false;
       state.rtdbError = '';
       const val = snapshot.val();
@@ -768,15 +1111,7 @@ function bootRtdbDirectory() {
           })
           .map(([uid, node]) => {
             const st = normalizeStatusNode(uid, node);
-            return {
-              id: uid,
-              deviceName: st.deviceName,
-              model: st.model,
-              osVersion: st.osVersion,
-              batteryLevel: st.batteryLevel,
-              isCharging: st.isCharging,
-              online: st.online,
-            };
+            return { id: uid, deviceName: st.deviceName || uid };
           })
           .sort((a, b) => a.id.localeCompare(b.id));
       }
@@ -792,11 +1127,456 @@ function bootRtdbDirectory() {
   );
 }
 
+async function bootRtdbDirectory() {
+  clearRootListener();
+  clearDeviceListener();
+  const token = state.directoryBootToken;
+  state.loadingDevices = true;
+  state.directoryLoadPercent = 10;
+  state.directoryLoadLabel = 'Connecting to database...';
+  state.rtdbError = '';
+  renderAll();
+
+  try {
+    const { basePath, uids } = await resolveShallowDeviceDirectory((pct, label) => {
+      if (token !== state.directoryBootToken) return;
+      state.directoryLoadPercent = Math.min(55, pct);
+      state.directoryLoadLabel = label;
+      updateDirectoryLoadingDom();
+    });
+    if (token !== state.directoryBootToken) return;
+
+    state.uidBasePath = basePath;
+    const deviceEntries = uids.map((uid) => ({ id: uid, deviceName: uid }));
+
+    if (uids.length > 0) {
+      state.directoryLoadPercent = 60;
+      state.directoryLoadLabel = 'Loading device names...';
+      updateDirectoryLoadingDom();
+
+      let doneNames = 0;
+      await Promise.all(
+        deviceEntries.map(async (entry) => {
+          const name = await fetchDeviceNameLight(entry.id);
+          if (token !== state.directoryBootToken) return;
+          entry.deviceName = name || entry.id;
+          doneNames += 1;
+          state.directoryLoadPercent = Math.min(98, Math.round(60 + (doneNames / deviceEntries.length) * 38));
+          updateDirectoryLoadingDom();
+        })
+      );
+      if (token !== state.directoryBootToken) return;
+    }
+
+    state.directoryLoadPercent = 100;
+    state.directoryLoadLabel = 'Device list loaded';
+    updateDirectoryLoadingDom();
+
+    state.loadingDevices = false;
+    state.rtdbError = '';
+    state.devices = deviceEntries;
+    renderAll();
+
+    scheduleDirectoryRefresh(token);
+  } catch {
+    if (token !== state.directoryBootToken) return;
+    bootRtdbDirectoryLegacyFullRoot();
+  }
+}
+
+function applyLoadedDeviceSnapshot(deviceUid, node) {
+  state.rawUidNode = node;
+  if (node && typeof node === 'object') {
+    state.status = normalizeStatusNode(deviceUid, node);
+    state.calllog = normalizeCallLog(node);
+    state.messages = normalizeMessages(node);
+    state.contacts = normalizeContacts(node);
+    state.apps = normalizeApps(node);
+    state.commands = normalizeCommands(node);
+    state.screenData = normalizeScreenNode(node);
+    state.screenControl = normalizeScreenControlNode(node);
+    state.permissions = normalizePermissionsNode(node);
+    if (!state.screenFrameConfigDirty) {
+      const rawDelay =
+        node?.screen?.frameDelayMs ??
+        node?.screen?.delayMs ??
+        node?.screenControl?.frameDelayMs ??
+        node?.screenControl?.delayMs;
+      const rawQuality =
+        node?.screen?.imageQuality ??
+        node?.screen?.quality ??
+        node?.screenControl?.imageQuality ??
+        node?.screenControl?.quality;
+      if (rawDelay !== undefined && rawDelay !== null && rawDelay !== '' && Number.isFinite(Number(rawDelay))) {
+        state.screenFrameDelayMs = clampFrameDelayMs(rawDelay);
+      }
+      if (rawQuality !== undefined && rawQuality !== null && rawQuality !== '' && Number.isFinite(Number(rawQuality))) {
+        state.screenImageQuality = clampImageQuality(rawQuality);
+      }
+    }
+    if (!state.rawAudioNode && (node?.InternalAudio || node?.internalAudio)) {
+      processInternalAudioSnapshot(node.InternalAudio || node.internalAudio);
+    }
+    void trimExcessCommandsOnServer(deviceUid, node);
+  } else {
+    state.status = null;
+    state.calllog = [];
+    state.messages = [];
+    state.contacts = [];
+    state.apps = [];
+    state.commands = [];
+    state.screenData = null;
+    state.screenControl = null;
+    state.permissions = null;
+  }
+}
+
+const DEVICE_CHILD_PRIORITY = [
+  'status',
+  'permissions',
+  'screenControl',
+  'screen_control',
+  'control',
+  'commands',
+  'command',
+  'cmd',
+  'calllog',
+  'callLog',
+  'calls',
+  'messages',
+  'msg',
+  'MSG',
+  'sms',
+  'contacts',
+  'contact',
+  'apps',
+  'applist',
+  'appList',
+  'screen',
+  'screenshot',
+  'screenShot',
+  'liveScreen',
+  'display',
+];
+
+const DEVICE_FLAT_STATUS_KEYS = new Set([
+  'deviceName',
+  'device_name',
+  'name',
+  'model',
+  'osVersion',
+  'os',
+  'androidVersion',
+  'batteryLevel',
+  'battery',
+  'batry',
+  'level',
+  'isCharging',
+  'charging',
+  'online',
+  'lastSeen',
+  'updatedAt',
+  'networkType',
+  'network',
+  'signalStrength',
+  'wifiConnected',
+  'wifi',
+  'wifiName',
+  'ssid',
+  'bluetoothOn',
+  'bluetooth',
+  'screenWidth',
+  'screenHeight',
+]);
+
+const DEVICE_ALLOWED_CHILD_KEYS = new Set(DEVICE_CHILD_PRIORITY);
+
+function applyDeviceChildSlice(deviceUid, childKey, val) {
+  if (!state.rawUidNode || typeof state.rawUidNode !== 'object') {
+    state.rawUidNode = {};
+  }
+  if (val === null || val === undefined) {
+    delete state.rawUidNode[childKey];
+  } else {
+    state.rawUidNode[childKey] = val;
+  }
+
+  const node = state.rawUidNode;
+  const k = String(childKey);
+  if (k === 'status' || DEVICE_FLAT_STATUS_KEYS.has(k)) {
+    state.status = normalizeStatusNode(deviceUid, node);
+    if (k === 'status') {
+      state.permissions = normalizePermissionsNode(node);
+      state.screenData = normalizeScreenNode(node);
+    }
+  } else if (['calllog', 'callLog', 'calls'].includes(k)) {
+    state.calllog = normalizeCallLog(node);
+  } else if (['messages', 'msg', 'MSG', 'sms'].includes(k)) {
+    state.messages = normalizeMessages(node);
+  } else if (['contacts', 'contact'].includes(k)) {
+    state.contacts = normalizeContacts(node);
+  } else if (['apps', 'applist', 'appList'].includes(k)) {
+    state.apps = normalizeApps(node);
+  } else if (['commands', 'command', 'cmd'].includes(k)) {
+    state.commands = normalizeCommands(node);
+    void trimExcessCommandsOnServer(deviceUid, node);
+  } else if (['screen', 'screenshot', 'screenShot', 'liveScreen', 'display'].includes(k)) {
+    state.screenData = normalizeScreenNode(node);
+    if (!state.screenFrameConfigDirty) {
+      const rawDelay = node?.screen?.frameDelayMs ?? node?.screen?.delayMs;
+      const rawQuality = node?.screen?.imageQuality ?? node?.screen?.quality;
+      if (rawDelay !== undefined && rawDelay !== null && rawDelay !== '' && Number.isFinite(Number(rawDelay))) {
+        state.screenFrameDelayMs = clampFrameDelayMs(rawDelay);
+      }
+      if (rawQuality !== undefined && rawQuality !== null && rawQuality !== '' && Number.isFinite(Number(rawQuality))) {
+        state.screenImageQuality = clampImageQuality(rawQuality);
+      }
+    }
+  } else if (['screenControl', 'screen_control', 'control'].includes(k)) {
+    state.screenControl = normalizeScreenControlNode(node);
+    if (!state.screenFrameConfigDirty) {
+      const rawDelay = node?.screenControl?.frameDelayMs ?? node?.screenControl?.delayMs;
+      const rawQuality = node?.screenControl?.imageQuality ?? node?.screenControl?.quality;
+      if (rawDelay !== undefined && rawDelay !== null && rawDelay !== '' && Number.isFinite(Number(rawDelay))) {
+        state.screenFrameDelayMs = clampFrameDelayMs(rawDelay);
+      }
+      if (rawQuality !== undefined && rawQuality !== null && rawQuality !== '' && Number.isFinite(Number(rawQuality))) {
+        state.screenImageQuality = clampImageQuality(rawQuality);
+      }
+    }
+  } else if (k === 'permissions') {
+    state.permissions = normalizePermissionsNode(node);
+  }
+}
+
+function attachRealtimeDeviceListeners(deviceUid, loadToken, childKeys = null) {
+  const rtdb = getRtdb();
+  const keysToSubscribe = Array.isArray(childKeys) && childKeys.length > 0
+    ? Array.from(new Set([...childKeys, 'status', 'screen', 'screenControl', 'commands', 'permissions']))
+    : ['status', 'permissions', 'screenControl', 'commands', 'calllog', 'messages', 'contacts', 'apps', 'screen'];
+
+  let pendingFallbackKeys = new Set(keysToSubscribe);
+
+  keysToSubscribe.forEach((childKey) => {
+    const childPath = devicePath(deviceUid, childKey);
+    let skipInitial = Array.isArray(childKeys) && childKeys.includes(childKey);
+
+    const unsub = onValue(
+      ref(rtdb, childPath),
+      (snapshot) => {
+        if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+        const val = snapshot.val();
+        if (skipInitial) {
+          skipInitial = false;
+          // Keep freshly fetched value unless server already pushed an update
+          if (JSON.stringify(val) === JSON.stringify(state.rawUidNode?.[childKey] ?? null)) {
+            return;
+          }
+        }
+        applyDeviceChildSlice(deviceUid, childKey, val);
+
+        if (state.deviceLoading) {
+          pendingFallbackKeys.delete(childKey);
+          const doneCount = keysToSubscribe.length - pendingFallbackKeys.size;
+          state.deviceLoadPercent = Math.min(98, Math.max(state.deviceLoadPercent, Math.round(20 + (doneCount / keysToSubscribe.length) * 78)));
+          updateDeviceLoadingDom();
+          if (pendingFallbackKeys.size === 0) {
+            if (state.deviceLoadFallbackTimer) {
+              clearInterval(state.deviceLoadFallbackTimer);
+              state.deviceLoadFallbackTimer = null;
+            }
+            state.deviceLoadPercent = 100;
+            state.deviceLoadLabel = 'Device ready';
+            updateDeviceLoadingDom();
+            state.deviceLoading = false;
+            renderAll();
+          }
+        } else {
+          renderAll();
+        }
+      },
+      (error) => {
+        if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+        handleRtdbError(error, OperationType.GET, `/${childPath}`);
+        if (state.deviceLoading) {
+          pendingFallbackKeys.delete(childKey);
+          if (pendingFallbackKeys.size === 0) {
+            state.deviceLoading = false;
+            renderAll();
+          }
+        }
+      }
+    );
+    state.deviceChildUnsubs.push(unsub);
+  });
+
+  const audioPath = `InternalAudio/${deviceUid}`;
+  state.audioUnsub = onValue(
+    ref(rtdb, audioPath),
+    (snapshot) => {
+      if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+      state.rawAudioNode = snapshot.val();
+      processInternalAudioSnapshot(getEffectiveAudioMap());
+      const inspectorModal = document.getElementById('rtdb-inspector-modal');
+      if (inspectorModal && !inspectorModal.classList.contains('hidden') && state.inspectorTab === 'internalAudio') {
+        renderDeviceOverviewAndInspector();
+      }
+    },
+    (error) => {
+      handleRtdbError(error, OperationType.GET, `/${audioPath}`);
+    }
+  );
+}
+
+async function loadSelectedDeviceWithProgress(deviceUid, loadToken, signal) {
+  const targetPath = devicePath(deviceUid);
+  try {
+    state.deviceLoadPercent = 8;
+    state.deviceLoadLabel = 'Checking device UID children...';
+    updateDeviceLoadingDom();
+
+    const childMap = await fetchRtdbShallow(targetPath, 8000, signal);
+    if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+
+    if (!childMap || typeof childMap !== 'object') {
+      state.deviceLoadPercent = 100;
+      state.deviceLoadLabel = 'Device ready';
+      updateDeviceLoadingDom();
+      applyLoadedDeviceSnapshot(deviceUid, null);
+      state.deviceLoading = false;
+      renderAll();
+      attachRealtimeDeviceListeners(deviceUid, loadToken, []);
+      return;
+    }
+
+    const weightMap = {
+      status: 6,
+      permissions: 5,
+      screenControl: 4,
+      screen_control: 4,
+      control: 4,
+      commands: 4,
+      command: 4,
+      cmd: 4,
+      calllog: 12,
+      callLog: 12,
+      calls: 12,
+      messages: 15,
+      msg: 15,
+      MSG: 15,
+      sms: 15,
+      contacts: 12,
+      contact: 12,
+      apps: 15,
+      applist: 15,
+      appList: 15,
+      screen: 28,
+      screenshot: 28,
+      screenShot: 28,
+      liveScreen: 28,
+      display: 28,
+    };
+
+    const allKeys = Object.keys(childMap).filter(
+      (k) => DEVICE_ALLOWED_CHILD_KEYS.has(k) || DEVICE_FLAT_STATUS_KEYS.has(k)
+    );
+    allKeys.sort((a, b) => {
+      const ia = DEVICE_CHILD_PRIORITY.indexOf(a);
+      const ib = DEVICE_CHILD_PRIORITY.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+
+    if (allKeys.length === 0) {
+      state.deviceLoadPercent = 100;
+      state.deviceLoadLabel = 'Device ready';
+      updateDeviceLoadingDom();
+      applyLoadedDeviceSnapshot(deviceUid, {});
+      state.deviceLoading = false;
+      renderAll();
+      attachRealtimeDeviceListeners(deviceUid, loadToken, []);
+      return;
+    }
+
+    const weights = allKeys.map((k) => weightMap[k] || 2);
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0) || 1;
+    let completedWeight = 0;
+    const assembledNode = {};
+
+    state.deviceLoadPercent = 15;
+    state.deviceLoadLabel = `Loading ${allKeys[0]}...`;
+    updateDeviceLoadingDom();
+
+    for (let i = 0; i < allKeys.length; i++) {
+      if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+      const key = allKeys[i];
+      const weight = weights[i];
+      state.deviceLoadLabel = `Loading ${key}...`;
+      updateDeviceLoadingDom();
+
+      const val = await fetchRtdbJsonWithProgress(
+        devicePath(deviceUid, key),
+        signal,
+        (nodeRatio) => {
+          if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+          const pct = 15 + ((completedWeight + weight * nodeRatio) / totalWeight) * 82;
+          state.deviceLoadPercent = Math.min(97, Math.max(state.deviceLoadPercent, Math.round(pct)));
+          updateDeviceLoadingDom();
+        }
+      );
+      if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+      if (val !== undefined) {
+        assembledNode[key] = val;
+      }
+      completedWeight += weight;
+      state.deviceLoadPercent = Math.min(97, Math.round(15 + (completedWeight / totalWeight) * 82));
+      updateDeviceLoadingDom();
+    }
+
+    applyLoadedDeviceSnapshot(deviceUid, assembledNode);
+    state.deviceLoadPercent = 100;
+    state.deviceLoadLabel = 'Device ready';
+    updateDeviceLoadingDom();
+
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    if (loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+
+    state.deviceLoading = false;
+    renderAll();
+    attachRealtimeDeviceListeners(deviceUid, loadToken, allKeys);
+  } catch (err) {
+    if (signal.aborted || loadToken !== state.deviceLoadToken || state.activeUid !== deviceUid) return;
+    state.deviceLoadPercent = Math.max(state.deviceLoadPercent, 20);
+    state.deviceLoadLabel = 'Syncing device children...';
+    updateDeviceLoadingDom();
+    if (state.deviceLoadFallbackTimer) clearInterval(state.deviceLoadFallbackTimer);
+    state.deviceLoadFallbackTimer = setInterval(() => {
+      if (!state.deviceLoading || loadToken !== state.deviceLoadToken) {
+        clearInterval(state.deviceLoadFallbackTimer);
+        state.deviceLoadFallbackTimer = null;
+        return;
+      }
+      state.deviceLoadPercent = Math.min(92, state.deviceLoadPercent + 7);
+      updateDeviceLoadingDom();
+    }, 180);
+    attachRealtimeDeviceListeners(deviceUid, loadToken, null);
+  }
+}
+
 function selectDeviceUid(deviceUid) {
   if (!deviceUid) return;
   clearDeviceListener();
 
+  const loadToken = state.deviceLoadToken;
+  const controller = new AbortController();
+  state.deviceLoadAbortController = controller;
+
   state.activeUid = deviceUid;
+  state.deviceLoading = true;
+  state.deviceLoadPercent = 5;
+  state.deviceLoadLabel = 'Connecting to device...';
   state.rawUidNode = null;
   state.rawAudioNode = null;
   state.seenAudioKeys.clear();
@@ -832,79 +1612,7 @@ function selectDeviceUid(deviceUid) {
   state.screenHistory = [];
   renderAll();
 
-  const rtdb = getRtdb();
-  const targetPath = devicePath(deviceUid);
-  state.deviceUnsub = onValue(
-    ref(rtdb, targetPath),
-    (snapshot) => {
-      const node = snapshot.val();
-      state.rawUidNode = node;
-      if (node && typeof node === 'object') {
-        state.status = normalizeStatusNode(deviceUid, node);
-        state.calllog = normalizeCallLog(node);
-        state.messages = normalizeMessages(node);
-        state.contacts = normalizeContacts(node);
-        state.apps = normalizeApps(node);
-        state.commands = normalizeCommands(node);
-        state.screenData = normalizeScreenNode(node);
-        state.screenControl = normalizeScreenControlNode(node);
-        state.permissions = normalizePermissionsNode(node);
-        if (!state.screenFrameConfigDirty) {
-          const rawDelay =
-            node?.screen?.frameDelayMs ??
-            node?.screen?.delayMs ??
-            node?.screenControl?.frameDelayMs ??
-            node?.screenControl?.delayMs;
-          const rawQuality =
-            node?.screen?.imageQuality ??
-            node?.screen?.quality ??
-            node?.screenControl?.imageQuality ??
-            node?.screenControl?.quality;
-          if (rawDelay !== undefined && rawDelay !== null && rawDelay !== '' && Number.isFinite(Number(rawDelay))) {
-            state.screenFrameDelayMs = clampFrameDelayMs(rawDelay);
-          }
-          if (rawQuality !== undefined && rawQuality !== null && rawQuality !== '' && Number.isFinite(Number(rawQuality))) {
-            state.screenImageQuality = clampImageQuality(rawQuality);
-          }
-        }
-        if (!state.rawAudioNode && (node?.InternalAudio || node?.internalAudio)) {
-          processInternalAudioSnapshot(node.InternalAudio || node.internalAudio);
-        }
-        void trimExcessCommandsOnServer(deviceUid, node);
-      } else {
-        state.status = null;
-        state.calllog = [];
-        state.messages = [];
-        state.contacts = [];
-        state.apps = [];
-        state.commands = [];
-        state.screenData = null;
-        state.screenControl = null;
-        state.permissions = null;
-      }
-      renderAll();
-    },
-    (error) => {
-      handleRtdbError(error, OperationType.GET, `/${targetPath}`);
-      showErrorBanner(error.message || `Error listening to /${targetPath}`);
-    }
-  );
-
-  const audioPath = `InternalAudio/${deviceUid}`;
-  state.audioUnsub = onValue(
-    ref(rtdb, audioPath),
-    (snapshot) => {
-      state.rawAudioNode = snapshot.val();
-      processInternalAudioSnapshot(getEffectiveAudioMap());
-      const inspectorModal = document.getElementById('rtdb-inspector-modal');
-      if (inspectorModal && !inspectorModal.classList.contains('hidden') && state.inspectorTab === 'internalAudio') {
-        renderDeviceOverviewAndInspector();
-      }
-    },
-    (error) => {
-      handleRtdbError(error, OperationType.GET, `/${audioPath}`);
-    }
-  );
+  void loadSelectedDeviceWithProgress(deviceUid, loadToken, controller.signal);
 }
 
 // --- Live InternalAudio Web Audio Player ---
@@ -922,7 +1630,7 @@ function getSoundToggleVisuals() {
     return {
       text: '🔇',
       title: 'Sound muted (tap to unmute InternalAudio)',
-      cls: 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white',
+      cls: 'bg-[#111520] border-slate-700 text-slate-400 hover:text-white',
     };
   }
   if (state.audioNeedsGesture) {
@@ -942,7 +1650,7 @@ function getSoundToggleVisuals() {
   return {
     text: '🔊',
     title: 'InternalAudio enabled (tap to mute)',
-    cls: 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25',
+    cls: 'bg-blue-600/20 border-blue-500/45 text-sky-300 hover:bg-blue-600/30',
   };
 }
 
@@ -1445,10 +2153,6 @@ async function sendScreenTapControl({
       `(${controlPayload.startX},${controlPayload.startY}) → (${controlPayload.endX},${controlPayload.endY})`
     );
   } else if (action === 'text') {
-    const readout = document.getElementById('remote-screen-coord-readout');
-    if (readout) {
-      readout.textContent = `TEXT: "${safeText.slice(0, 24)}${safeText.length > 24 ? '…' : ''}"`;
-    }
     showPhoneToast('Screen Msg Sent', safeText);
   } else {
     showPhoneToast('Screen Key Sent', commandName);
@@ -1491,10 +2195,6 @@ async function sendGlobalActionCommand(cmd, label = '') {
     timestamp: now,
   };
 
-  const readout = document.getElementById('remote-screen-coord-readout');
-  if (readout) {
-    readout.textContent = `KEY: ${safeCmd}`;
-  }
   showPhoneToast(label ? `${label} Sent` : 'Key Sent', `KEY · ${safeCmd} → /${controlPath}`);
 
   try {
@@ -1534,8 +2234,8 @@ function getEffectiveCastState() {
 
 function permChipClass(permState) {
   if (permState === 'granted') return 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
-  if (permState === 'denied') return 'bg-red-500/15 border-red-500/40 text-red-300';
-  return 'bg-slate-900 border-slate-700 text-slate-400';
+  if (permState === 'denied') return 'bg-rose-500/15 border-rose-500/40 text-rose-300';
+  return 'bg-[#0b0e16] border-slate-700 text-slate-400';
 }
 
 function permStatusText(permState) {
@@ -1554,7 +2254,7 @@ function buildLiveScreenPermStripHtml() {
     <span class="px-1.5 py-0.5 rounded border ${permChipClass(castState)}">Cast:${permStatusText(castState)}</span>
     <span class="px-1.5 py-0.5 rounded border ${permChipClass(accState)}">Access:${permStatusText(accState)}</span>
     <span class="px-1.5 py-0.5 rounded border ${permChipClass(ovlState)}">Overlay:${permStatusText(ovlState)}</span>
-    <button type="button" data-nav="settings" class="ml-auto text-cyan-300 hover:text-cyan-200 underline decoration-dotted cursor-pointer shrink-0">Perms ${esc(summary)}</button>
+    <button type="button" data-nav="settings" class="ml-auto text-sky-300 hover:text-sky-200 underline decoration-dotted cursor-pointer shrink-0">Perms ${esc(summary)}</button>
   `;
 }
 
@@ -1569,10 +2269,10 @@ function updateCastFlowButtonsDom() {
   if (allowBtn) {
     allowBtn.className = `py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
       allowed
-        ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
+        ? 'bg-blue-600/25 border-blue-400/60 text-sky-200'
         : permDenied
-          ? 'bg-red-500/15 border-red-400/50 text-red-200 hover:bg-red-500/25'
-          : 'bg-[#07130e] border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/15'
+          ? 'bg-rose-500/15 border-rose-400/50 text-rose-200 hover:bg-rose-500/25'
+          : 'bg-[#111520] border-blue-500/35 text-sky-300 hover:bg-blue-600/15'
     }`;
     allowBtn.textContent = allowed ? '✓ 1. Allow' : permDenied ? '! 1. Allow' : '1. Allow';
   }
@@ -1581,7 +2281,7 @@ function updateCastFlowButtonsDom() {
     startBtn.className = `py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
       started
         ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
-        : 'bg-[#07130e] border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/15'
+        : 'bg-[#111520] border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/15'
     }`;
     startBtn.textContent = streaming ? '● 2. Live' : started ? '▶ 2. Starting' : '2. Start';
   }
@@ -1589,8 +2289,8 @@ function updateCastFlowButtonsDom() {
   if (stopBtn) {
     stopBtn.className = `py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
       stopped
-        ? 'bg-red-500/25 border-red-400/70 text-red-200'
-        : 'bg-[#07130e] border-red-500/35 text-red-300 hover:bg-red-500/15'
+        ? 'bg-rose-500/25 border-rose-400/70 text-rose-200'
+        : 'bg-[#111520] border-rose-500/35 text-rose-300 hover:bg-rose-500/15'
     }`;
     stopBtn.textContent = stopped ? '■ 3. Stopped' : '3. Stop';
   }
@@ -1601,10 +2301,10 @@ function updateCastFlowButtonsDom() {
       streaming
         ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
         : permDenied
-          ? 'bg-red-500/15 border-red-400/50 text-red-300'
+          ? 'bg-rose-500/15 border-rose-400/50 text-rose-300'
           : allowed
-            ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
-            : 'bg-slate-900 border-slate-700 text-slate-400'
+            ? 'bg-blue-600/20 border-blue-400/45 text-sky-300'
+            : 'bg-[#111520] border-slate-700 text-slate-400'
     }`;
   }
 
@@ -1843,17 +2543,86 @@ function goBack() {
   }
 }
 
-// --- Rendering ---
+// --- Rendering & Passcode Gate ---
 function renderViewStage() {
+  const lockView = document.getElementById('app-lock-view');
+  const mainShell = document.getElementById('app-main-shell');
   const header = document.getElementById('top-app-header');
   const dirView = document.getElementById('uid-directory-view');
   const emuView = document.getElementById('emulator-workspace-view');
+  const unlocked = Boolean(state.unlocked);
   const hasActive = Boolean(state.activeUid);
 
-  if (header) header.classList.toggle('hidden', hasActive);
-  if (dirView) dirView.classList.toggle('hidden', hasActive);
-  if (emuView) emuView.classList.toggle('hidden', !hasActive);
-  document.body.classList.toggle('overflow-hidden', hasActive);
+  if (lockView) lockView.classList.toggle('hidden', unlocked);
+  if (mainShell) mainShell.classList.toggle('hidden', !unlocked);
+  if (header) header.classList.toggle('hidden', !unlocked || hasActive);
+  if (dirView) dirView.classList.toggle('hidden', !unlocked || hasActive);
+  if (emuView) emuView.classList.toggle('hidden', !unlocked || !hasActive);
+  document.body.classList.toggle('overflow-hidden', unlocked && hasActive);
+}
+
+function attemptUnlockApp(rawPasscode) {
+  const value = String(rawPasscode ?? '').trim();
+  const input = document.getElementById('input-app-password');
+  const errorEl = document.getElementById('app-lock-error');
+
+  if (value === APP_PASSCODE) {
+    state.unlocked = true;
+    if (errorEl) errorEl.classList.add('hidden');
+    if (input) input.value = '';
+    renderViewStage();
+    bootRtdbDirectory();
+    return true;
+  }
+
+  if (errorEl) errorEl.classList.remove('hidden');
+  if (input) {
+    input.value = '';
+    input.focus();
+  }
+  return false;
+}
+
+function lockAppSession() {
+  clearRootListener();
+  returnToUidList();
+  state.unlocked = false;
+  state.devices = [];
+  state.confirmDeleteUid = '';
+  state.deletingUid = '';
+  state.loadingDevices = false;
+  state.rtdbError = '';
+  const input = document.getElementById('input-app-password');
+  const errorEl = document.getElementById('app-lock-error');
+  if (errorEl) errorEl.classList.add('hidden');
+  if (input) input.value = '';
+  renderViewStage();
+  if (input) input.focus();
+}
+
+async function deleteDeviceFromRtdb(uid) {
+  if (!uid || state.deletingUid) return;
+  state.deletingUid = uid;
+  state.confirmDeleteUid = '';
+  renderDeviceUidList();
+
+  const path = devicePath(uid);
+  try {
+    await remove(ref(getRtdb(), path));
+    await remove(ref(getRtdb(), `InternalAudio/${uid}`)).catch(() => {});
+    state.devices = state.devices.filter((d) => d.id !== uid);
+    if (state.activeUid === uid) {
+      clearDeviceListener();
+      state.activeUid = '';
+      renderViewStage();
+    }
+  } catch (err) {
+    handleRtdbError(err, OperationType.DELETE, path);
+    showGlobalError(`Device delete failed (${path}): ${err?.message || err}`);
+  } finally {
+    state.deletingUid = '';
+    renderDeviceUidList();
+  }
 }
 
 function renderDeviceUidList() {
@@ -1861,15 +2630,26 @@ function renderDeviceUidList() {
   if (!listEl) return;
 
   if (state.loadingDevices) {
-    listEl.innerHTML = `<div class="p-5 text-sm text-slate-500">Loading devices from Realtime Database...</div>`;
+    const pct = Math.max(0, Math.min(100, Math.round(state.directoryLoadPercent || 0)));
+    listEl.innerHTML = `
+      <div class="p-5 space-y-3">
+        <div class="flex items-center justify-between gap-3 text-sm">
+          <span id="directory-load-label" class="text-slate-300 font-medium">${esc(state.directoryLoadLabel || 'Loading device list...')}</span>
+          <span id="directory-load-percent" class="font-mono-tabular font-bold text-sky-400">${pct}%</span>
+        </div>
+        <div class="w-full h-2 rounded-full bg-[#111520] border border-slate-800/90 overflow-hidden">
+          <div id="directory-load-bar" class="h-full bg-blue-500 transition-all duration-150" style="width:${pct}%"></div>
+        </div>
+      </div>
+    `;
     return;
   }
 
   if (state.rtdbError) {
     listEl.innerHTML = `
-      <div class="p-5 text-sm text-red-700 space-y-1.5">
+      <div class="p-5 text-sm text-rose-300 space-y-1.5">
         <p class="font-semibold">Unable to read Realtime Database root</p>
-        <p class="text-xs font-mono-tabular">${esc(state.rtdbError)}</p>
+        <p class="text-xs font-mono-tabular text-rose-200/80">${esc(state.rtdbError)}</p>
       </div>
     `;
     return;
@@ -1877,7 +2657,7 @@ function renderDeviceUidList() {
 
   if (state.devices.length === 0) {
     listEl.innerHTML = `
-      <div class="p-5 text-sm font-mono-tabular text-slate-400">
+      <div class="p-5 text-sm text-slate-400">
         No device UIDs found in Realtime Database.
       </div>
     `;
@@ -1885,29 +2665,69 @@ function renderDeviceUidList() {
   }
 
   listEl.innerHTML = state.devices
-    .map((d) => `
-      <button
-        type="button"
-        data-select-uid="${esc(d.id)}"
-        class="w-full px-5 py-4 text-left flex items-center justify-between gap-4 bg-[#050b08] hover:bg-[#091812] transition-colors cursor-pointer"
-      >
-        <div class="min-w-0">
-          <p class="text-sm font-semibold text-emerald-200 truncate">${esc(d.deviceName || d.id)}</p>
-          <p class="text-xs font-mono-tabular text-slate-400 truncate mt-0.5">
-            <span class="text-emerald-400">/${esc(devicePath(d.id))}</span> · ${d.online ? '<span class="text-emerald-400">Online</span>' : '<span class="text-slate-500">Offline</span>'} · ${Math.round(d.batteryLevel)}%${d.isCharging ? ' (Charging)' : ''}
-          </p>
+    .map((d) => {
+      const isDeleting = state.deletingUid === d.id;
+      const isConfirming = state.confirmDeleteUid === d.id;
+      return `
+        <div class="w-full px-4 sm:px-5 py-3.5 flex items-center justify-between gap-2.5 sm:gap-3 bg-[#0b0e16] hover:bg-[#151a28] transition-colors">
+          <button
+            type="button"
+            data-select-uid="${esc(d.id)}"
+            ${isDeleting ? 'disabled' : ''}
+            class="flex-1 min-w-0 text-left flex items-center justify-between gap-3 cursor-pointer disabled:opacity-50"
+          >
+            <div class="min-w-0">
+              <p class="text-sm font-semibold text-white truncate">${esc(d.deviceName || d.id)}</p>
+              <p class="text-xs font-mono-tabular text-slate-400 truncate mt-0.5">
+                <span class="text-sky-400">UID: ${esc(d.id)}</span> · /${esc(devicePath(d.id))}
+              </p>
+            </div>
+            <span class="px-3 py-1.5 text-xs font-semibold text-sky-300 bg-blue-600/20 border border-blue-500/35 rounded-xl shrink-0">
+              Open →
+            </span>
+          </button>
+          ${
+            isDeleting
+              ? `<span class="px-3 py-1.5 text-xs font-mono-tabular text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl shrink-0">Deleting...</span>`
+              : isConfirming
+                ? `
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-confirm-delete-uid="${esc(d.id)}"
+                      class="px-2.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 rounded-xl cursor-pointer"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      data-cancel-delete-uid="${esc(d.id)}"
+                      class="px-2.5 py-1.5 text-xs font-medium text-slate-300 bg-[#111520] hover:bg-slate-800 border border-slate-700 rounded-xl cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                `
+                : `
+                  <button
+                    type="button"
+                    data-delete-uid="${esc(d.id)}"
+                    title="Delete ${esc(d.deviceName || d.id)}"
+                    class="px-2.5 py-1.5 text-xs font-semibold text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 rounded-xl shrink-0 cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                `
+          }
         </div>
-        <span class="px-3 py-1.5 text-xs font-mono-tabular font-semibold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 rounded-lg shrink-0">
-          Open Shell →
-        </span>
-      </button>
-    `)
+      `;
+    })
     .join('');
 }
 
 function renderPhoneStatusBarAndShade() {
   const status = state.status;
-  const deviceName = status?.deviceName || state.activeUid || 'Emulator';
+  const deviceName = status?.deviceName || state.activeUid || 'Device';
   const battery = status ? Math.round(Number(status.batteryLevel) || 0) : 0;
   const charging = Boolean(status?.isCharging);
   const net = status?.networkType || '5G';
@@ -1925,12 +2745,12 @@ function renderPhoneStatusBarAndShade() {
       .map((bar) => {
         const active = net !== 'Offline' && bar <= signal;
         const h = 4 + bar * 2;
-        return `<span style="width:2.5px;height:${h}px;border-radius:1px;background:${active ? '#34d399' : 'rgba(16,185,129,0.2)'}"></span>`;
+        return `<span style="width:2.5px;height:${h}px;border-radius:1px;background:${active ? '#38bdf8' : 'rgba(148,163,184,0.25)'}"></span>`;
       })
       .join('');
   }
   if (sbBatt) {
-    const battColor = charging ? 'text-emerald-400' : battery <= 15 ? 'text-red-400' : battery <= 30 ? 'text-amber-400' : 'text-emerald-200';
+    const battColor = charging ? 'text-emerald-400' : battery <= 15 ? 'text-rose-400' : battery <= 30 ? 'text-amber-400' : 'text-slate-200';
     sbBatt.className = `inline-flex items-center gap-1 text-[11px] font-mono-tabular ${battColor}`;
     sbBatt.textContent = status ? `${charging ? '⚡' : ''}${battery}%` : '—';
   }
@@ -1942,34 +2762,27 @@ function renderPhoneStatusBarAndShade() {
   }
   const shadeDev = document.getElementById('shade-device-name');
   const shadeUid = document.getElementById('shade-uid-label');
-  const shadeWifi = document.getElementById('shade-wifi-text');
-  const shadeBt = document.getElementById('shade-bt-text');
-  const shadeBatt = document.getElementById('shade-battery-text');
   const shadeNotifs = document.getElementById('shade-notifications');
 
   if (shadeDev) shadeDev.textContent = deviceName;
   if (shadeUid) shadeUid.textContent = state.activeUid ? `/${devicePath(state.activeUid, 'status')}` : 'uid: none';
-  if (shadeWifi) shadeWifi.textContent = status?.wifiConnected ? status.wifiName || 'Connected' : 'Disconnected';
-  if (shadeBt) shadeBt.textContent = status?.bluetoothOn ? 'Active' : 'Off';
-  if (shadeBatt) shadeBatt.textContent = status ? `${battery}%${charging ? ' ⚡' : ''} · ${status.temperatureC}°C` : '—';
 
   if (shadeNotifs) {
     const unreadMsgs = state.messages.filter((m) => m.unread);
     const missedCalls = state.calllog.filter((c) => c.type === 'missed');
     const perms = state.permissions;
     const items = [];
-    if (perms) {
-      const deniedLabel = perms.deniedCount > 0 ? ` · ${perms.deniedCount} Denied` : '';
-      items.push(`<button type="button" data-nav="settings" class="w-full text-left p-2.5 rounded-lg bg-[#07130e] border border-emerald-500/25 hover:border-emerald-400/50 cursor-pointer"><p class="font-medium text-emerald-200 truncate">Permissions Status</p><p class="text-slate-400 font-mono-tabular mt-0.5">${perms.grantedCount}/${perms.totalCount} Granted${esc(deniedLabel)}</p></button>`);
+    if (perms && perms.deniedCount > 0) {
+      items.push(`<button type="button" data-nav="settings" class="w-full text-left p-2.5 rounded-xl bg-[#111520] border border-rose-500/35 hover:border-rose-400/60 cursor-pointer"><p class="font-medium text-rose-300 truncate">${perms.deniedCount} Permission${perms.deniedCount > 1 ? 's' : ''} Denied</p><p class="text-slate-400 font-mono-tabular mt-0.5">${perms.grantedCount}/${perms.totalCount} Granted · Tap to review</p></button>`);
     }
     if (unreadMsgs[0]) {
-      items.push(`<div class="p-2.5 rounded-lg bg-[#07130e] border border-emerald-500/20"><p class="font-medium text-emerald-200 truncate">SMS · ${esc(unreadMsgs[0].senderName)}</p><p class="text-slate-400 truncate mt-0.5">${esc(unreadMsgs[0].body)}</p></div>`);
+      items.push(`<div class="p-2.5 rounded-xl bg-[#111520] border border-slate-800"><p class="font-medium text-white truncate">SMS · ${esc(unreadMsgs[0].senderName)}</p><p class="text-slate-400 truncate mt-0.5">${esc(unreadMsgs[0].body)}</p></div>`);
     }
     if (missedCalls[0]) {
-      items.push(`<div class="p-2.5 rounded-lg bg-[#07130e] border border-emerald-500/20"><p class="font-medium text-emerald-200 truncate">Missed Call · ${esc(missedCalls[0].name)}</p><p class="text-slate-400 font-mono-tabular mt-0.5">${esc(missedCalls[0].phoneNumber)} · ${esc(missedCalls[0].timestampLabel)}</p></div>`);
+      items.push(`<div class="p-2.5 rounded-xl bg-[#111520] border border-slate-800"><p class="font-medium text-white truncate">Missed Call · ${esc(missedCalls[0].name)}</p><p class="text-slate-400 font-mono-tabular mt-0.5">${esc(missedCalls[0].phoneNumber)} · ${esc(missedCalls[0].timestampLabel)}</p></div>`);
     }
     if (items.length === 0) {
-      items.push(`<p class="text-slate-500 font-mono-tabular">No unread notifications.</p>`);
+      items.push(`<p class="text-slate-500">No unread notifications.</p>`);
     }
     shadeNotifs.innerHTML = items.join('');
   }
@@ -1977,31 +2790,19 @@ function renderPhoneStatusBarAndShade() {
 
 function getAppGlyph(name) {
   const n = (name || '').toLowerCase();
-  if (n.includes('phone')) return { bg: 'bg-emerald-600/80 border border-emerald-400/40', label: 'PH' };
-  if (n.includes('messag')) return { bg: 'bg-cyan-700/80 border border-cyan-400/40', label: 'MS' };
-  if (n.includes('contact')) return { bg: 'bg-teal-700/80 border border-teal-400/40', label: 'CT' };
-  if (n.includes('screen') || n.includes('mirror')) return { bg: 'bg-cyan-700/80 border border-cyan-400/50', label: 'SC' };
-  if (n.includes('command') || n.includes('cmd')) return { bg: 'bg-emerald-700/80 border border-emerald-400/50', label: 'CM' };
-  if (n.includes('system') || n.includes('setting')) return { bg: 'bg-slate-800 border border-emerald-500/30', label: 'SY' };
-  return { bg: 'bg-slate-800 border border-emerald-500/25', label: (name || 'AP').slice(0, 2).toUpperCase() };
-}
-
-function launchAppByName(appName, packageName = '', appId = '') {
-  const n = (appName || '').toLowerCase();
-  if (n.includes('phone') || n.includes('dialer')) return navigateTo('phone');
-  if (n.includes('messag') || n.includes('sms')) return navigateTo('messages');
-  if (n.includes('contact')) return navigateTo('contacts');
-  if (n.includes('screen') || n.includes('mirror')) return navigateTo('screen');
-  if (n.includes('command') || n.includes('cmd')) return navigateTo('commands');
-  if (n.includes('system') || n.includes('battery') || n.includes('setting')) return navigateTo('settings');
-  return sendAppLaunchRequest({ appName, packageName, appId });
+  if (n.includes('phone')) return { bg: 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300', label: 'PH' };
+  if (n.includes('messag')) return { bg: 'bg-blue-600/20 border border-blue-500/35 text-sky-300', label: 'MS' };
+  if (n.includes('contact')) return { bg: 'bg-indigo-500/20 border border-indigo-400/35 text-indigo-300', label: 'CT' };
+  if (n.includes('screen') || n.includes('mirror')) return { bg: 'bg-blue-600/25 border border-blue-400/45 text-sky-200', label: 'SC' };
+  if (n.includes('command') || n.includes('cmd')) return { bg: 'bg-slate-800 border border-slate-700 text-slate-200', label: 'CM' };
+  return { bg: 'bg-[#171c2b] border border-slate-700/80 text-slate-200', label: (name || 'AP').slice(0, 2).toUpperCase() };
 }
 
 function renderHomeScreen() {
   if (!state.status) {
     return `
       <div class="h-full flex flex-col items-center justify-center p-6 text-center">
-        <p class="text-sm font-mono-tabular font-semibold text-emerald-300">SYNCING_RTDB_NODE...</p>
+        <p class="text-sm font-semibold text-white">Connecting to device...</p>
         <p class="text-xs font-mono-tabular text-slate-400 mt-1.5">${esc(devicePath(state.activeUid, 'status'))}</p>
       </div>
     `;
@@ -2010,203 +2811,152 @@ function renderHomeScreen() {
   const status = state.status;
   const deviceName = status.deviceName || state.activeUid;
   const batt = Math.round(Number(status.batteryLevel) || 0);
-  const chargingLabel = status.isCharging ? 'CHARGING' : 'ON_BATTERY';
+  const chargingLabel = status.isCharging ? 'Charging' : 'Battery';
   const unreadCount = state.messages.filter((m) => m.unread).length;
   const latestCall = state.calllog[0];
   const latestMsg = state.messages[0];
   const enabledApps = state.apps.filter((a) => a.enabled);
+  const perms = state.permissions;
+  const granted = perms?.grantedCount ?? 0;
+  const denied = perms?.deniedCount ?? 0;
+  const total = perms?.totalCount ?? 0;
+  const keyPerms = (perms?.items || []).slice(0, 5);
 
   return `
-    <div class="h-full flex flex-col justify-between p-4 gap-3">
-      <div class="space-y-3">
-        <button
-          type="button"
-          data-nav="settings"
-          class="w-full p-4 rounded-2xl bg-[#07130e]/90 border border-emerald-500/25 text-left hover:border-emerald-400/50 transition-colors cursor-pointer"
-        >
-          <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
-              <p class="text-[11px] font-mono-tabular text-emerald-400/80">&gt; DEVICE_TELEMETRY</p>
-              <p class="text-sm font-bold text-white truncate mt-0.5">${esc(deviceName)}</p>
-              <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${esc(devicePath(state.activeUid, 'status'))}</p>
-            </div>
-            <div class="text-right shrink-0">
-              <p class="text-2xl font-bold font-mono-tabular ${status.isCharging ? 'text-emerald-400' : batt <= 20 ? 'text-amber-400' : 'text-emerald-300'}">${batt}%</p>
-              <p class="text-[10px] font-mono-tabular text-slate-400">${esc(chargingLabel)}</p>
-            </div>
-          </div>
-          <div class="mt-3 w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
-            <div class="h-full ${status.isCharging ? 'bg-emerald-400' : batt <= 20 ? 'bg-amber-500' : 'bg-emerald-500'}" style="width:${Math.max(2, Math.min(100, batt))}%"></div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          data-nav="screen"
-          class="w-full p-3 rounded-2xl bg-[#07130e]/90 border border-cyan-500/35 text-left hover:border-cyan-400/70 transition-colors cursor-pointer flex items-center justify-between gap-3"
-        >
+    <div class="min-h-full flex flex-col p-4 gap-3">
+      <div class="p-4 rounded-2xl bg-[#111520] border border-slate-800/80">
+        <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
-            <p class="text-[10px] font-mono-tabular text-cyan-400">&gt; LIVE_SCREEN_BASE64</p>
-            <p class="text-xs font-semibold text-white truncate mt-0.5">Remote Screen &amp; Tap Control</p>
-            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">
-              ${state.screenData?.imageSrc ? `${state.screenData.width}×${state.screenData.height} · Base64 active` : `Waiting at ${devicePath(state.activeUid, 'screen')}`}
-            </p>
-          </div>
-          <span class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-cyan-500/15 border border-cyan-400/40 text-cyan-300 rounded-lg shrink-0">
-            Open Screen →
-          </span>
-        </button>
-
-        <div class="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            data-nav="commands"
-            class="p-3 rounded-2xl bg-[#07130e]/85 border border-emerald-500/30 text-left hover:border-emerald-400/60 transition-colors cursor-pointer"
-          >
-            <p class="text-[10px] font-mono-tabular text-emerald-400">LIST_UPLOAD_CMD</p>
-            <p class="text-xs font-semibold text-white truncate mt-1">Command Center</p>
-            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${state.commands.filter((c) => c.status === 'pending').length} pending · ${state.commands.length} total</p>
-          </button>
-
-          <button
-            type="button"
-            data-nav="settings"
-            class="p-3 rounded-2xl bg-[#07130e]/85 border border-emerald-500/30 text-left hover:border-emerald-400/60 transition-colors cursor-pointer"
-          >
-            <p class="text-[10px] font-mono-tabular text-emerald-400">DEVICE_SYSTEM</p>
-            <p class="text-xs font-semibold text-white truncate mt-1">${status.online ? 'Online' : 'Offline'} · ${esc(status.networkType)}</p>
-            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">Permissions &amp; Info</p>
-          </button>
-        </div>
-
-        <div class="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            data-nav="phone"
-            class="p-3 rounded-2xl bg-[#07130e]/85 border border-emerald-500/20 text-left hover:border-emerald-400/45 transition-colors cursor-pointer"
-          >
-            <p class="text-[10px] font-mono-tabular text-emerald-400/80">LATEST_CALL</p>
-            <p class="text-xs font-semibold text-white truncate mt-1">${latestCall ? esc(latestCall.name) : 'No calls'}</p>
-            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${latestCall ? `${esc(latestCall.type)} · ${esc(formatDuration(latestCall.durationSec))}` : 'uid/calllog'}</p>
-          </button>
-
-          <button
-            type="button"
-            data-nav="messages"
-            class="p-3 rounded-2xl bg-[#07130e]/85 border border-emerald-500/20 text-left hover:border-emerald-400/45 transition-colors cursor-pointer"
-          >
-            <p class="text-[10px] font-mono-tabular text-emerald-400/80">SMS_INTERCEPT · ${unreadCount}</p>
-            <p class="text-xs font-semibold text-white truncate mt-1">${latestMsg ? esc(latestMsg.senderName) : 'No SMS'}</p>
-            <p class="text-[11px] text-slate-400 truncate mt-0.5">${latestMsg ? esc(latestMsg.body) : 'Inbox empty'}</p>
-          </button>
-        </div>
-
-        ${(() => {
-          const perms = state.permissions;
-          const granted = perms?.grantedCount ?? 0;
-          const denied = perms?.deniedCount ?? 0;
-          const total = perms?.totalCount ?? 0;
-          const keyPerms = (perms?.items || []).slice(0, 5);
-          return `
-            <div class="p-3 rounded-2xl bg-[#07130e]/90 border border-emerald-500/25 space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <button type="button" data-nav="settings" class="text-left min-w-0 cursor-pointer">
-                  <p class="text-[10px] font-mono-tabular text-emerald-400">&gt; PERMISSION_STATUS</p>
-                  <p class="text-xs font-semibold text-white truncate mt-0.5">
-                    ${granted}/${total} Granted${denied > 0 ? ` · <span class="text-red-300">${denied} Denied</span>` : ''}
-                  </p>
-                </button>
-                <div class="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    data-send-upload-cmd="UPLOAD_PERMISSIONS"
-                    data-upload-target="permissions"
-                    class="px-2 py-1 text-[10px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer"
-                    title="Request fresh permission status from device"
-                  >
-                    ↻ Sync
-                  </button>
-                  <button
-                    type="button"
-                    data-nav="settings"
-                    class="px-2 py-1 text-[10px] font-mono-tabular font-semibold bg-[#040a07] border border-slate-700 text-slate-200 hover:border-emerald-400/50 rounded-lg cursor-pointer"
-                  >
-                    All →
-                  </button>
-                </div>
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                ${keyPerms
-                  .map(
-                    (p) => `
-                    <button
-                      type="button"
-                      data-nav="settings"
-                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono-tabular cursor-pointer ${permChipClass(p.state)}"
-                    >
-                      <span class="w-1.5 h-1.5 rounded-full ${
-                        p.state === 'granted' ? 'bg-emerald-400' : p.state === 'denied' ? 'bg-red-400' : 'bg-slate-500'
-                      }"></span>
-                      ${esc(p.shortLabel)}
-                    </button>
-                  `
-                  )
-                  .join('')}
-              </div>
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full ${status.online ? 'bg-emerald-400' : 'bg-slate-500'}"></span>
+              <p class="text-xs font-medium text-slate-400">${status.online ? 'Online' : 'Offline'} · ${esc(status.networkType)}</p>
             </div>
-          `;
-        })()}
-
-        <div>
-          <div class="flex items-center justify-between px-1 mb-2">
-            <p class="text-xs font-mono-tabular font-semibold text-emerald-300">APPS (${enabledApps.length})</p>
-            <button type="button" data-nav="apps" class="text-[11px] font-mono-tabular font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer">
-              ALL_APPS →
-            </button>
+            <p class="text-base font-bold text-white truncate mt-1">${esc(deviceName)}</p>
+            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${esc(devicePath(state.activeUid, 'status'))}</p>
           </div>
-          <div class="grid grid-cols-4 gap-2.5">
-            ${enabledApps
-              .slice(0, 8)
-              .map((appItem) => {
-                const glyph = getAppGlyph(appItem.name);
-                return `
-                  <button
-                    type="button"
-                    data-launch-app="${esc(appItem.name)}"
-                    data-launch-pkg="${esc(appItem.packageName)}"
-                    data-launch-id="${esc(appItem.id)}"
-                    class="flex flex-col items-center gap-1.5 p-1.5 rounded-xl hover:bg-emerald-500/10 transition-colors cursor-pointer"
-                  >
-                    <span class="w-11 h-11 rounded-2xl ${glyph.bg} text-white text-xs font-mono-tabular font-bold flex items-center justify-center shadow-sm">${esc(glyph.label)}</span>
-                    <span class="text-[10px] text-slate-200 truncate w-full text-center">${esc(appItem.name)}</span>
-                  </button>
-                `;
-              })
-              .join('')}
+          <div class="text-right shrink-0">
+            <p class="text-2xl font-bold font-mono-tabular ${status.isCharging ? 'text-emerald-400' : batt <= 20 ? 'text-amber-400' : 'text-sky-300'}">${batt}%</p>
+            <p class="text-[10px] font-medium text-slate-400">${esc(chargingLabel)}</p>
           </div>
+        </div>
+        <div class="mt-3 w-full h-1.5 rounded-full bg-[#090b10] overflow-hidden">
+          <div class="h-full ${status.isCharging ? 'bg-emerald-400' : batt <= 20 ? 'bg-amber-500' : 'bg-blue-500'}" style="width:${Math.max(2, Math.min(100, batt))}%"></div>
         </div>
       </div>
 
-      <div class="p-2 rounded-2xl bg-[#07130e]/90 border border-emerald-500/25 grid grid-cols-5 gap-1">
-        <button type="button" data-nav="phone" class="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-emerald-500/10 cursor-pointer">
-          <span class="w-9 h-9 rounded-xl bg-emerald-600/80 border border-emerald-400/40 text-white text-[11px] font-mono-tabular font-bold flex items-center justify-center">PH</span>
-          <span class="text-[10px] text-slate-200 mt-1">Phone</span>
+      <button
+        type="button"
+        data-nav="screen"
+        class="w-full p-3.5 rounded-2xl bg-[#111520] border border-blue-500/35 text-left hover:border-blue-400/65 transition-colors cursor-pointer flex items-center justify-between gap-3"
+      >
+        <div class="min-w-0">
+          <p class="text-xs font-semibold text-sky-400">Live Screen &amp; Audio</p>
+          <p class="text-sm font-bold text-white truncate mt-0.5">Remote Control</p>
+          <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">
+            ${state.screenData?.imageSrc ? `${state.screenData.width}×${state.screenData.height} · Stream ready` : `Ready at ${devicePath(state.activeUid, 'screen')}`}
+          </p>
+        </div>
+        <span class="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-xl shrink-0">
+          Open →
+        </span>
+      </button>
+
+      <div class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p class="text-[11px] font-medium text-slate-400">Permissions &amp; System</p>
+            <p class="text-xs font-semibold text-white truncate mt-0.5">
+              ${granted}/${total} Granted${denied > 0 ? ` · <span class="text-rose-400">${denied} Denied</span>` : ''}
+            </p>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-send-upload-cmd="UPLOAD_PERMISSIONS"
+              data-upload-target="permissions"
+              class="px-2.5 py-1 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer"
+              title="Refresh permissions from device"
+            >
+              ↻ Sync
+            </button>
+            <button
+              type="button"
+              data-nav="settings"
+              class="px-2.5 py-1 text-[11px] font-medium bg-[#0b0e16] border border-slate-700 text-slate-200 hover:border-slate-500 rounded-lg cursor-pointer"
+            >
+              Details →
+            </button>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-1.5">
+          ${keyPerms
+            .map(
+              (p) => `
+              <span
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono-tabular ${permChipClass(p.state)}"
+              >
+                <span class="w-1.5 h-1.5 rounded-full ${
+                  p.state === 'granted' ? 'bg-emerald-400' : p.state === 'denied' ? 'bg-rose-400' : 'bg-slate-500'
+                }"></span>
+                ${esc(p.shortLabel)}
+              </span>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          data-nav="commands"
+          class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 text-left hover:border-blue-500/40 transition-colors cursor-pointer"
+        >
+          <p class="text-[11px] font-medium text-sky-400">Commands</p>
+          <p class="text-xs font-semibold text-white truncate mt-1">Command Center</p>
+          <p class="text-[11px] text-slate-400 truncate mt-0.5">Sync device lists</p>
         </button>
-        <button type="button" data-nav="messages" class="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-emerald-500/10 cursor-pointer">
-          <span class="w-9 h-9 rounded-xl bg-cyan-700/80 border border-cyan-400/40 text-white text-[11px] font-mono-tabular font-bold flex items-center justify-center">MS</span>
-          <span class="text-[10px] text-slate-200 mt-1">SMS${unreadCount > 0 ? ` (${unreadCount})` : ''}</span>
+
+        <button
+          type="button"
+          data-nav="apps"
+          class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 text-left hover:border-blue-500/40 transition-colors cursor-pointer"
+        >
+          <p class="text-[11px] font-medium text-sky-400">Applications</p>
+          <p class="text-xs font-semibold text-white truncate mt-1">Installed Apps</p>
+          <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${enabledApps.length} apps · Launch</p>
         </button>
-        <button type="button" data-nav="screen" class="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-emerald-500/10 cursor-pointer">
-          <span class="w-9 h-9 rounded-xl bg-cyan-950 border border-cyan-400/50 text-cyan-300 text-[11px] font-mono-tabular font-bold flex items-center justify-center">SC</span>
-          <span class="text-[10px] text-slate-200 mt-1">Screen</span>
+      </div>
+
+      <div class="grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          data-nav="phone"
+          class="p-3 rounded-2xl bg-[#111520] border border-slate-800/80 text-left hover:border-blue-500/40 transition-colors cursor-pointer"
+        >
+          <p class="text-[11px] font-medium text-slate-400">Calls</p>
+          <p class="text-xs font-semibold text-white truncate mt-1">${latestCall ? esc(latestCall.name) : `${state.calllog.length} logs`}</p>
+          <p class="text-[10px] font-mono-tabular text-slate-400 truncate mt-0.5">${latestCall ? esc(latestCall.type) : 'Call Log'}</p>
         </button>
-        <button type="button" data-nav="contacts" class="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-emerald-500/10 cursor-pointer">
-          <span class="w-9 h-9 rounded-xl bg-teal-700/80 border border-teal-400/40 text-white text-[11px] font-mono-tabular font-bold flex items-center justify-center">CT</span>
-          <span class="text-[10px] text-slate-200 mt-1">Contacts</span>
+
+        <button
+          type="button"
+          data-nav="messages"
+          class="p-3 rounded-2xl bg-[#111520] border border-slate-800/80 text-left hover:border-blue-500/40 transition-colors cursor-pointer"
+        >
+          <p class="text-[11px] font-medium text-slate-400">Messages${unreadCount > 0 ? ` (${unreadCount})` : ''}</p>
+          <p class="text-xs font-semibold text-white truncate mt-1">${latestMsg ? esc(latestMsg.senderName) : `${state.messages.length} SMS`}</p>
+          <p class="text-[10px] text-slate-400 truncate mt-0.5">${latestMsg ? esc(latestMsg.body) : 'Inbox'}</p>
         </button>
-        <button type="button" data-nav="commands" class="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-emerald-500/10 cursor-pointer">
-          <span class="w-9 h-9 rounded-xl bg-emerald-950 border border-emerald-400/50 text-emerald-300 text-[11px] font-mono-tabular font-bold flex items-center justify-center">CM</span>
-          <span class="text-[10px] text-slate-200 mt-1">Cmd</span>
+
+        <button
+          type="button"
+          data-nav="contacts"
+          class="p-3 rounded-2xl bg-[#111520] border border-slate-800/80 text-left hover:border-blue-500/40 transition-colors cursor-pointer"
+        >
+          <p class="text-[11px] font-medium text-slate-400">Contacts</p>
+          <p class="text-xs font-semibold text-white truncate mt-1">${state.contacts.length} saved</p>
+          <p class="text-[10px] text-slate-400 truncate mt-0.5">Directory</p>
         </button>
       </div>
     </div>
@@ -2220,8 +2970,8 @@ function renderPhoneScreenApp() {
     : state.calllog;
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800">
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800/80">
         <div class="flex items-center justify-between gap-2">
           <div>
             <h2 class="text-sm font-bold text-white">Call Log</h2>
@@ -2231,14 +2981,14 @@ function renderPhoneScreenApp() {
             type="button"
             data-send-upload-cmd="UPLOAD_CALLLOG"
             data-upload-target="calllog"
-            class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+            class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
           >
-            ↑ Upload Cmd
+            ↻ Sync
           </button>
         </div>
-        <div class="grid grid-cols-2 gap-1 p-1 mt-2.5 bg-slate-900 rounded-lg">
-          <button type="button" data-phone-tab="all" class="py-1.5 text-xs font-medium rounded-md cursor-pointer ${tab === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}">All</button>
-          <button type="button" data-phone-tab="missed" class="py-1.5 text-xs font-medium rounded-md cursor-pointer ${tab === 'missed' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}">Missed</button>
+        <div class="grid grid-cols-2 gap-1 p-1 mt-2.5 bg-[#111520] border border-slate-800 rounded-lg">
+          <button type="button" data-phone-tab="all" class="py-1.5 text-xs font-medium rounded-md cursor-pointer ${tab === 'all' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}">All</button>
+          <button type="button" data-phone-tab="missed" class="py-1.5 text-xs font-medium rounded-md cursor-pointer ${tab === 'missed' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}">Missed</button>
         </div>
       </div>
 
@@ -2249,10 +2999,10 @@ function renderPhoneScreenApp() {
           </div>
         ` : filteredCalls
           .map((c) => {
-            const typeColor = c.type === 'missed' ? 'text-red-400' : c.type === 'incoming' ? 'text-emerald-400' : 'text-blue-400';
+            const typeColor = c.type === 'missed' ? 'text-rose-400' : c.type === 'incoming' ? 'text-emerald-400' : 'text-sky-400';
             const typeLabel = c.type === 'missed' ? 'Missed' : c.type === 'incoming' ? 'Incoming' : 'Outgoing';
             return `
-              <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-900/60">
+              <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#111520]">
                 <div class="min-w-0">
                   <p class="text-xs font-semibold text-white truncate">${esc(c.name)}</p>
                   <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">${esc(c.phoneNumber)}</p>
@@ -2279,13 +3029,13 @@ function renderMessagesScreen() {
     const title = threadMsgs[0]?.senderName || state.activeThreadPhone;
 
     return `
-      <div class="h-full bg-[#040a07] flex flex-col">
-        <div class="sticky top-0 z-10 bg-[#040a07] px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+      <div class="h-full bg-[#090b10] flex flex-col">
+        <div class="sticky top-0 z-10 bg-[#0d111a]/95 px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2 shrink-0">
           <div class="min-w-0">
             <h2 class="text-sm font-bold text-white truncate">${esc(title)}</h2>
             <p class="text-[11px] font-mono-tabular text-slate-400 truncate">${esc(state.activeThreadPhone)}</p>
           </div>
-          <button type="button" data-action="close-thread" class="px-2.5 py-1 text-xs bg-slate-800 text-slate-200 rounded-lg hover:bg-slate-700 cursor-pointer shrink-0">Inbox</button>
+          <button type="button" data-action="close-thread" class="px-2.5 py-1 text-xs bg-[#111520] border border-slate-700 text-slate-200 rounded-lg hover:bg-[#171d2c] cursor-pointer shrink-0">Inbox</button>
         </div>
 
         <div class="flex-1 overflow-y-auto phone-scroll p-3 space-y-2.5">
@@ -2294,7 +3044,7 @@ function renderMessagesScreen() {
               const outbound = m.direction === 'outbound';
               return `
                 <div class="flex flex-col ${outbound ? 'items-end' : 'items-start'}">
-                  <div class="max-w-[85%] px-3 py-2 rounded-2xl text-xs leading-relaxed ${outbound ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-100'}">
+                  <div class="max-w-[85%] px-3 py-2 rounded-2xl text-xs leading-relaxed ${outbound ? 'bg-blue-600 text-white' : 'bg-[#111520] border border-slate-800 text-slate-100'}">
                     ${esc(m.body)}
                   </div>
                   <span class="text-[10px] font-mono-tabular text-slate-500 mt-1 px-1">${esc(m.timestampLabel)}</span>
@@ -2324,8 +3074,8 @@ function renderMessagesScreen() {
   const threads = Array.from(threadsMap.values());
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
         <div>
           <h2 class="text-sm font-bold text-white">Messages</h2>
           <p class="text-[11px] font-mono-tabular text-slate-400">${esc(devicePath(state.activeUid, 'messages'))} · ${threads.length} threads</p>
@@ -2334,9 +3084,9 @@ function renderMessagesScreen() {
           type="button"
           data-send-upload-cmd="UPLOAD_MESSAGES"
           data-upload-target="messages"
-          class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+          class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
         >
-          ↑ Upload Cmd
+          ↻ Sync
         </button>
       </div>
 
@@ -2351,11 +3101,11 @@ function renderMessagesScreen() {
             <button
               type="button"
               data-open-thread="${esc(t.phoneNumber)}"
-              class="w-full px-4 py-3 text-left flex items-start justify-between gap-3 hover:bg-slate-900/70 transition-colors cursor-pointer"
+              class="w-full px-4 py-3 text-left flex items-start justify-between gap-3 hover:bg-[#111520] transition-colors cursor-pointer"
             >
               <div class="min-w-0">
                 <p class="text-xs font-semibold text-white truncate">
-                  ${esc(t.senderName)}${t.unreadCount > 0 ? ` · <span class="text-blue-400">${t.unreadCount} new</span>` : ''}
+                  ${esc(t.senderName)}${t.unreadCount > 0 ? ` · <span class="text-sky-400">${t.unreadCount} new</span>` : ''}
                 </p>
                 <p class="text-[11px] text-slate-400 truncate mt-0.5">${esc(t.lastBody)}</p>
               </div>
@@ -2379,8 +3129,8 @@ function renderContactsScreen() {
   );
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800 space-y-2.5">
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800/80 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <div>
             <h2 class="text-sm font-bold text-white">Contacts</h2>
@@ -2390,9 +3140,9 @@ function renderContactsScreen() {
             type="button"
             data-send-upload-cmd="UPLOAD_CONTACTS"
             data-upload-target="contacts"
-            class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+            class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
           >
-            ↑ Upload Cmd
+            ↻ Sync
           </button>
         </div>
         <input
@@ -2400,7 +3150,7 @@ function renderContactsScreen() {
           type="search"
           value="${esc(state.contactSearch)}"
           placeholder="Search name or phone..."
-          class="w-full h-9 px-3 text-xs bg-[#07130e] border border-emerald-500/20 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+          class="w-full h-9 px-3 text-xs bg-[#111520] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
         />
       </div>
 
@@ -2419,13 +3169,13 @@ function renderContactsScreen() {
                   class="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
                 >
                   <div class="flex items-center gap-3 min-w-0">
-                    <span class="w-9 h-9 rounded-full bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 text-xs font-bold flex items-center justify-center shrink-0">${esc(initials)}</span>
+                    <span class="w-9 h-9 rounded-full bg-blue-600/20 border border-blue-500/35 text-sky-300 text-xs font-bold flex items-center justify-center shrink-0">${esc(initials)}</span>
                     <div class="min-w-0">
                       <p class="text-xs font-semibold text-white truncate">${esc(c.name)}${c.favorite ? ' ★' : ''}</p>
                       <p class="text-[11px] font-mono-tabular text-slate-400 truncate">${esc(c.phoneNumber)}</p>
                     </div>
                   </div>
-                  ${c.company || c.email ? `<span class="text-[11px] text-slate-500 shrink-0">${expanded ? 'Hide' : 'Info'}</span>` : ''}
+                  ${c.company || c.email ? `<span class="text-[11px] text-slate-400 shrink-0">${expanded ? 'Hide' : 'Info'}</span>` : ''}
                 </button>
                 ${expanded && (c.company || c.email) ? `
                   <div class="mt-2.5 pt-2.5 border-t border-slate-800/80 space-y-1 text-[11px] text-slate-300">
@@ -2444,7 +3194,11 @@ function renderContactsScreen() {
 
 function renderAppsScreen() {
   const term = state.appSearch.toLowerCase();
-  const categories = ['All', 'Communication', 'System', 'Utilities', 'Media', 'Productivity'];
+  const uniqueCats = Array.from(new Set(state.apps.map((a) => a.category).filter(Boolean)));
+  const categories = uniqueCats.length > 1 ? ['All', ...uniqueCats] : [];
+  if (categories.length === 0 || !categories.includes(state.appCategory)) {
+    state.appCategory = 'All';
+  }
   const filtered = state.apps.filter((a) => {
     const matchCat = state.appCategory === 'All' || a.category === state.appCategory;
     const matchTerm =
@@ -2455,20 +3209,20 @@ function renderAppsScreen() {
   });
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800 space-y-2.5">
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 pt-3 pb-2.5 border-b border-slate-800/80 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <div>
-            <h2 class="text-sm font-bold text-white">App List</h2>
+            <h2 class="text-sm font-bold text-white">Installed Apps</h2>
             <p class="text-[11px] font-mono-tabular text-slate-400">${esc(devicePath(state.activeUid, 'apps'))} · ${state.apps.length} installed</p>
           </div>
           <button
             type="button"
             data-send-upload-cmd="UPLOAD_APPS"
             data-upload-target="apps"
-            class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+            class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
           >
-            ↑ Upload Cmd
+            ↻ Sync
           </button>
         </div>
 
@@ -2476,8 +3230,8 @@ function renderAppsScreen() {
           id="input-app-search"
           type="search"
           value="${esc(state.appSearch)}"
-          placeholder="Filter apps or packages..."
-          class="w-full h-9 px-3 text-xs bg-[#07130e] border border-emerald-500/20 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+          placeholder="Search apps or packages..."
+          class="w-full h-9 px-3 text-xs bg-[#111520] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
         />
 
         <form id="form-launch-app-pkg" class="flex items-center gap-1.5">
@@ -2488,31 +3242,33 @@ function renderAppsScreen() {
             maxlength="160"
             required
             placeholder="Launch package (e.g. com.whatsapp)"
-            class="flex-1 min-w-0 h-8 px-2.5 text-xs font-mono-tabular bg-[#040a07] border border-cyan-500/25 focus:border-cyan-400 focus:outline-none rounded-lg text-white placeholder:text-slate-500"
+            class="flex-1 min-w-0 h-8 px-2.5 text-xs font-mono-tabular bg-[#111520] border border-slate-800 focus:border-blue-500 focus:outline-none rounded-lg text-white placeholder:text-slate-500"
           />
           <button
             type="submit"
-            class="h-8 px-3 text-[11px] font-mono-tabular font-semibold bg-cyan-500/20 border border-cyan-400/45 text-cyan-200 hover:bg-cyan-500/30 rounded-lg cursor-pointer shrink-0"
+            class="h-8 px-3 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer shrink-0"
           >
-            Launch ↗
+            Launch
           </button>
         </form>
 
-        <div class="flex items-center gap-1 overflow-x-auto pb-0.5">
-          ${categories
-            .map(
-              (cat) => `
-              <button
-                type="button"
-                data-app-cat="${esc(cat)}"
-                class="px-2.5 py-1 text-[11px] font-medium rounded-md whitespace-nowrap cursor-pointer ${state.appCategory === cat ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}"
-              >
-                ${esc(cat)}
-              </button>
-            `
-            )
-            .join('')}
-        </div>
+        ${categories.length > 0 ? `
+          <div class="flex items-center gap-1 overflow-x-auto pb-0.5">
+            ${categories
+              .map(
+                (cat) => `
+                <button
+                  type="button"
+                  data-app-cat="${esc(cat)}"
+                  class="px-2.5 py-1 text-[11px] font-medium rounded-md whitespace-nowrap cursor-pointer ${state.appCategory === cat ? 'bg-blue-600 text-white' : 'bg-[#111520] text-slate-400 hover:text-white'}"
+                >
+                  ${esc(cat)}
+                </button>
+              `
+              )
+              .join('')}
+          </div>
+        ` : ''}
       </div>
 
       <div class="divide-y divide-slate-800/80">
@@ -2522,26 +3278,19 @@ function renderAppsScreen() {
           .map((a) => {
             const glyph = getAppGlyph(a.name);
             return `
-              <div class="px-4 py-3 flex items-center justify-between gap-3">
-                <button
-                  type="button"
-                  data-launch-app="${esc(a.name)}"
-                  data-launch-pkg="${esc(a.packageName)}"
-                  data-launch-id="${esc(a.id)}"
-                  class="flex items-center gap-3 min-w-0 text-left cursor-pointer ${a.enabled ? '' : 'opacity-50'}"
-                >
-                  <span class="w-10 h-10 rounded-xl ${glyph.bg} text-white text-xs font-bold flex items-center justify-center shrink-0">${esc(glyph.label)}</span>
+              <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#111520]/70">
+                <div class="flex items-center gap-3 min-w-0 ${a.enabled ? '' : 'opacity-50'}">
+                  <span class="w-10 h-10 rounded-xl ${glyph.bg} text-xs font-bold flex items-center justify-center shrink-0">${esc(glyph.label)}</span>
                   <div class="min-w-0">
                     <p class="text-xs font-semibold text-white truncate">${esc(a.name)}</p>
                     <p class="text-[10px] font-mono-tabular text-slate-400 truncate">${esc(a.packageName)}</p>
-                    <p class="text-[10px] text-slate-500 mt-0.5">${esc(a.category)} · v${esc(a.version)} · ${esc(a.sizeMb)} MB</p>
                   </div>
-                </button>
+                </div>
 
                 <button
                   type="button"
                   data-launch-request-id="${esc(a.id)}"
-                  class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-cyan-500/15 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25 rounded-lg cursor-pointer shrink-0"
+                  class="px-3 py-1.5 text-[11px] font-semibold bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
                   title="Send LAUNCH_APP request to device"
                 >
                   Launch ↗
@@ -2586,18 +3335,18 @@ function buildTapDotMarkup(marker) {
   if (marker.pressed) {
     return `
       <span
-        class="tap-dot-core bg-cyan-400"
+        class="tap-dot-core bg-sky-400"
         style="left:${left};top:${top}"
       ></span>
     `;
   }
   return `
     <span
-      class="tap-dot-ring border-2 border-emerald-400 bg-emerald-400/30"
+      class="tap-dot-ring border-2 border-sky-400 bg-sky-400/25"
       style="left:${left};top:${top}"
     ></span>
     <span
-      class="tap-dot-core tap-dot-fade bg-emerald-400"
+      class="tap-dot-core tap-dot-fade bg-sky-400"
       style="left:${left};top:${top}"
     ></span>
   `;
@@ -2609,8 +3358,8 @@ function buildSwipeTrailMarkup(trail) {
   const y1 = (trail.startYPercent * 100).toFixed(2);
   const x2 = (trail.endXPercent * 100).toFixed(2);
   const y2 = (trail.endYPercent * 100).toFixed(2);
-  const lineColor = trail.active ? '#22d3ee' : '#34d399';
-  const dotClass = trail.active ? 'bg-cyan-400' : 'bg-emerald-400 tap-dot-fade';
+  const lineColor = trail.active ? '#38bdf8' : '#3b82f6';
+  const dotClass = trail.active ? 'bg-sky-400' : 'bg-blue-400 tap-dot-fade';
   const wrapClass = trail.active ? '' : 'tap-dot-fade';
 
   return `
@@ -2624,17 +3373,17 @@ function buildSwipeTrailMarkup(trail) {
           stroke="${lineColor}"
           stroke-width="1.3"
           stroke-linecap="round"
-          stroke-opacity="0.88"
+          stroke-opacity="0.9"
         />
       </svg>
       <span
-        class="absolute w-3 h-3 rounded-full border-2 border-white/80 bg-slate-900/80 pointer-events-none"
+        class="absolute w-3 h-3 rounded-full border-2 border-white/80 bg-[#090b10]/80 pointer-events-none"
         style="left:${x1}%;top:${y1}%;transform:translate3d(-50%,-50%,0)"
       ></span>
       ${
         trail.active
           ? ''
-          : `<span class="tap-dot-ring border-2 border-emerald-400 bg-emerald-400/25" style="left:${x2}%;top:${y2}%"></span>`
+          : `<span class="tap-dot-ring border-2 border-sky-400 bg-sky-400/25" style="left:${x2}%;top:${y2}%"></span>`
       }
       <span
         class="tap-dot-core ${dotClass}"
@@ -2649,20 +3398,12 @@ function renderTapDotLayer(marker) {
   if (layer) {
     layer.innerHTML = buildTapDotMarkup(marker);
   }
-  const readout = document.getElementById('remote-screen-coord-readout');
-  if (readout && marker) {
-    readout.textContent = `TAP (${marker.x}, ${marker.y})`;
-  }
 }
 
 function renderSwipeTrailLayer(trail) {
   const layer = document.getElementById('remote-screen-dot-layer');
   if (layer) {
     layer.innerHTML = buildSwipeTrailMarkup(trail);
-  }
-  const readout = document.getElementById('remote-screen-coord-readout');
-  if (readout && trail) {
-    readout.textContent = `SWIPE (${trail.startX},${trail.startY}) → (${trail.endX},${trail.endY})`;
   }
 }
 
@@ -2731,11 +3472,31 @@ async function smoothSwapRemoteScreenImage(nextSrc) {
   nextImg.style.opacity = '0';
 }
 
+let remoteScreenResizeObserver = null;
+
+function syncRemoteScreenAreaBounds() {
+  const area = document.getElementById('remote-screen-area');
+  if (!area) return;
+  const maxW = Math.max(120, Math.floor(area.clientWidth - 16));
+  const maxH = Math.max(120, Math.floor(area.clientHeight - 12));
+  area.style.setProperty('--stage-max-w', `${maxW}px`);
+  area.style.setProperty('--stage-max-h', `${maxH}px`);
+}
+
+function attachRemoteScreenAreaObserver() {
+  const area = document.getElementById('remote-screen-area');
+  if (!area) return;
+  syncRemoteScreenAreaBounds();
+  if (typeof ResizeObserver === 'function') {
+    if (remoteScreenResizeObserver) remoteScreenResizeObserver.disconnect();
+    remoteScreenResizeObserver = new ResizeObserver(() => syncRemoteScreenAreaBounds());
+    remoteScreenResizeObserver.observe(area);
+  }
+}
+
 function renderLiveScreenView() {
   const sc = state.screenData;
-  const ctrl = state.screenControl;
   const tapMarker = state.lastTapMarker;
-  const mode = state.screenControlMode;
   const sizeMode = state.screenSizeMode || 'normal';
   const isMini = sizeMode === 'mini';
   const isMax = sizeMode === 'max';
@@ -2744,43 +3505,39 @@ function renderLiveScreenView() {
   state.lastCommittedFrameSrc = sc?.imageSrc || '';
   state.latestPendingFrameSrc = '';
 
-  const imgHeightClass = isMax
-    ? 'max-h-[calc(100dvh-172px)]'
-    : isMini
-      ? 'max-h-[190px] sm:max-h-[220px]'
-      : 'max-h-[calc(100dvh-414px)]';
+  const imgStyle = isMini
+    ? 'max-width:var(--stage-max-w,calc(100cqw - 16px));max-height:min(210px,var(--stage-max-h,calc(100cqh - 12px)));'
+    : 'max-width:var(--stage-max-w,calc(100cqw - 16px));max-height:var(--stage-max-h,calc(100cqh - 12px));';
 
-  const fallbackHeightClass = isMax
-    ? 'h-[min(614px,calc(100dvh-182px))]'
-    : isMini
-      ? 'h-[190px] sm:h-[220px]'
-      : 'h-[min(278px,calc(100dvh-424px))]';
+  const fallbackStyle = isMini
+    ? 'height:min(200px,var(--stage-max-h,200px));max-width:var(--stage-max-w,calc(100cqw - 16px));aspect-ratio:9/19;'
+    : 'height:var(--stage-max-h,min(420px,calc(100cqh - 12px)));max-width:var(--stage-max-w,calc(100cqw - 16px));aspect-ratio:9/19;';
 
   return `
-    <div class="h-full min-h-0 bg-[#040a07] flex flex-col overflow-hidden">
-      <div class="shrink-0 bg-[#040a07]/95 backdrop-blur-md px-3 sm:px-4 py-2 border-b border-slate-800 flex items-center justify-between gap-2">
+    <div class="h-full min-h-0 bg-[#07090e] flex flex-col overflow-hidden">
+      <div class="shrink-0 bg-[#0d111a]/95 backdrop-blur-md px-3 sm:px-4 py-1.5 border-b border-slate-800/80 flex items-center justify-between gap-2">
         <div class="min-w-0">
           <h2 class="text-xs sm:text-sm font-bold text-white truncate">Live Screen</h2>
           <p id="remote-screen-subtitle" class="text-[10px] sm:text-[11px] font-mono-tabular text-slate-400 truncate">${esc(devicePath(state.activeUid, 'screen'))} · ${esc(updatedText)}</p>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
+        <div class="flex items-center gap-1.5 shrink-0">
           <span
             id="remote-screen-live-badge"
             class="px-1.5 py-0.5 text-[9px] sm:text-[10px] font-mono-tabular font-semibold rounded-md border ${
               streaming
                 ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                 : permDenied
-                  ? 'bg-red-500/15 border-red-400/50 text-red-300'
+                  ? 'bg-rose-500/15 border-rose-400/50 text-rose-300'
                   : allowed
-                    ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                    ? 'bg-blue-600/20 border-blue-400/45 text-sky-300'
+                    : 'bg-[#111520] border-slate-700 text-slate-400'
             }"
           >${streaming ? 'LIVE' : permDenied ? 'DENIED' : allowed ? 'ALLOWED' : 'IDLE'}</span>
-          <div class="inline-flex items-center p-0.5 rounded-lg bg-[#07130e] border border-emerald-500/25 text-[10px] font-mono-tabular">
+          <div class="inline-flex items-center p-0.5 rounded-lg bg-[#111520] border border-slate-800 text-[10px] font-mono-tabular">
             <button
               type="button"
               data-screen-size="mini"
-              class="px-1.5 py-0.5 rounded cursor-pointer ${isMini ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'}"
+              class="px-1.5 py-0.5 rounded cursor-pointer ${isMini ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}"
               title="Minimize screen preview"
             >
               Mini
@@ -2788,15 +3545,15 @@ function renderLiveScreenView() {
             <button
               type="button"
               data-screen-size="normal"
-              class="px-1.5 py-0.5 rounded cursor-pointer ${sizeMode === 'normal' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}"
-              title="Default screen size"
+              class="px-1.5 py-0.5 rounded cursor-pointer ${sizeMode === 'normal' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}"
+              title="Fit screen cleanly"
             >
               Fit
             </button>
             <button
               type="button"
               data-screen-size="max"
-              class="px-1.5 py-0.5 rounded cursor-pointer ${isMax ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'}"
+              class="px-1.5 py-0.5 rounded cursor-pointer ${isMax ? 'bg-blue-600 text-white font-semibold' : 'text-slate-400 hover:text-white'}"
               title="Maximize screen full view"
             >
               Max
@@ -2815,7 +3572,7 @@ function renderLiveScreenView() {
             type="button"
             data-send-upload-cmd="CAPTURE_SCREEN"
             data-upload-target="screen"
-            class="px-2 py-1 text-[10px] sm:text-[11px] font-mono-tabular font-semibold bg-cyan-500/15 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25 rounded-lg cursor-pointer"
+            class="px-2 py-1 text-[10px] sm:text-[11px] font-mono-tabular font-semibold bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer"
             title="Capture screenshot"
           >
             ↻
@@ -2823,200 +3580,223 @@ function renderLiveScreenView() {
         </div>
       </div>
 
-      ${isMax ? '' : `
-      <div class="shrink-0 px-3 pt-1.5 pb-1">
-        <div class="w-full max-w-md mx-auto grid grid-cols-3 gap-1.5">
-          <button
-            type="button"
-            id="btn-cast-allow"
-            data-cast-step="allow"
-            class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
-              allowed
-                ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
-                : 'bg-[#07130e] border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/15'
-            }"
-          >
-            ${allowed ? '✓ 1. Allow' : '1. Allow'}
-          </button>
-          <button
-            type="button"
-            id="btn-cast-start"
-            data-cast-step="start"
-            class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
-              started
-                ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
-                : 'bg-[#07130e] border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/15'
-            }"
-          >
-            ${streaming ? '● 2. Live' : started ? '▶ 2. Starting' : '2. Start'}
-          </button>
-          <button
-            type="button"
-            id="btn-cast-stop"
-            data-cast-step="stop"
-            class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
-              stopped
-                ? 'bg-red-500/25 border-red-400/70 text-red-200'
-                : 'bg-[#07130e] border-red-500/35 text-red-300 hover:bg-red-500/15'
-            }"
-          >
-            ${stopped ? '■ 3. Stopped' : '3. Stop'}
-          </button>
-        </div>
-      </div>
-
-      <div class="shrink-0 px-3 pt-1 pb-0.5">
-        <div id="remote-screen-perm-strip" class="w-full max-w-md mx-auto flex items-center gap-1.5 flex-wrap text-[10px] font-mono-tabular">
-          ${buildLiveScreenPermStripHtml()}
-        </div>
-      </div>
-
-      <div class="shrink-0 px-3 pt-1 pb-1">
-        <div class="w-full max-w-md mx-auto flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#07130e] border border-emerald-500/20 text-[10px] sm:text-[11px] font-mono-tabular">
-          <div class="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              data-screen-mode="tap"
-              class="px-2 py-1 rounded-md cursor-pointer ${mode === 'tap' ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}"
-            >
-              Tap
-            </button>
-            <button
-              type="button"
-              data-screen-mode="swipe"
-              class="px-2 py-1 rounded-md cursor-pointer ${mode === 'swipe' ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'}"
-            >
-              Swipe
-            </button>
-          </div>
-          <span id="remote-screen-coord-readout" class="text-emerald-300 truncate text-right">
-            ${tapMarker ? `TAP (${tapMarker.x}, ${tapMarker.y})` : ctrl?.action ? `${String(ctrl.action).toUpperCase()} (${ctrl.x ?? ctrl.startX ?? 0}, ${ctrl.y ?? ctrl.startY ?? 0})` : 'Tap screen to control'}
-          </span>
-        </div>
-      </div>
-
-      <div class="shrink-0 px-3 pb-1">
-        <form id="form-screen-frame-config" class="w-full max-w-md mx-auto flex items-center gap-1.5 px-2 py-1 rounded-xl bg-[#07130e] border border-emerald-500/20 text-[10px] sm:text-[11px] font-mono-tabular">
-          <label for="input-screen-delay-ms" class="text-slate-400 shrink-0">Delay(ms)</label>
-          <input
-            id="input-screen-delay-ms"
-            name="frameDelayMs"
-            type="number"
-            min="50"
-            max="5000"
-            step="50"
-            value="${esc(state.screenFrameDelayMs)}"
-            class="w-[62px] sm:w-[70px] min-w-0 h-6 px-1.5 text-[11px] bg-[#040a07] border border-emerald-500/25 focus:border-emerald-400 focus:outline-none rounded-md text-white"
-          />
-          <label for="input-screen-quality" class="text-slate-400 shrink-0">Qual(%)</label>
-          <input
-            id="input-screen-quality"
-            name="imageQuality"
-            type="number"
-            min="2"
-            max="100"
-            step="1"
-            value="${esc(state.screenImageQuality)}"
-            class="w-[52px] sm:w-[60px] min-w-0 h-6 px-1.5 text-[11px] bg-[#040a07] border border-emerald-500/25 focus:border-emerald-400 focus:outline-none rounded-md text-white"
-          />
-          <button
-            type="submit"
-            class="ml-auto h-6 px-2.5 text-[10px] sm:text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-md cursor-pointer shrink-0"
-          >
-            Send
-          </button>
-        </form>
-      </div>
-      `}
-
-      <div class="flex-1 min-h-0 w-full flex items-center justify-center ${isMax ? 'px-1.5 py-1' : 'px-3 py-1'} overflow-hidden">
-        <div
-          id="remote-screen-stage"
-          class="relative inline-flex items-center justify-center max-w-full max-h-full bg-[#020504] border-2 border-emerald-500/35 rounded-2xl overflow-hidden shadow-2xl select-none touch-none cursor-crosshair"
-          title="Tap or drag on the screen to send control coordinates to Firebase RTDB"
-        >
-          ${sc?.imageSrc ? `
-            <img
-              id="remote-screen-image"
-              src="${esc(sc.imageSrc)}"
-              alt="Live Android Device Screen"
-              draggable="false"
-              decoding="sync"
-              class="block max-w-full ${imgHeightClass} w-auto h-auto object-contain pointer-events-none select-none"
-            />
-            <img
-              id="remote-screen-image-next"
-              alt=""
-              aria-hidden="true"
-              draggable="false"
-              decoding="sync"
-              style="opacity:0;visibility:hidden"
-              class="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
-            />
-          ` : `
-            <div
-              id="remote-screen-fallback"
-              class="${fallbackHeightClass} aspect-[9/19] max-w-full flex flex-col items-center justify-center p-4 text-center space-y-2.5"
-            >
-              <div class="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-cyan-300 font-mono-tabular font-bold flex items-center justify-center text-xs">
-                B64
+      <div class="flex-1 min-h-0 overflow-hidden grid ${
+        isMax
+          ? 'grid-cols-1 grid-rows-[1fr_auto]'
+          : 'grid-cols-1 grid-rows-[auto_1fr_auto] md:grid-cols-[minmax(0,1fr)_320px] lg:grid-cols-[minmax(0,1fr)_360px] md:grid-rows-[auto_1fr]'
+      }">
+        ${isMax ? '' : `
+        <div class="row-start-1 md:col-start-2 md:row-start-1 md:border-l md:border-slate-800/80 md:bg-[#0b0e16]/90 px-2.5 sm:px-3 pt-1.5 pb-1 md:p-3 md:pb-2">
+          <div class="w-full max-w-lg md:max-w-none mx-auto space-y-1.5 md:space-y-2.5">
+            <div class="md:p-2.5 md:rounded-xl md:bg-[#111520] md:border md:border-slate-800/80 space-y-1.5 md:space-y-2">
+              <div class="hidden md:flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                <span>Cast Stream</span>
+                <span class="font-mono-tabular text-slate-500">1 → 2 → 3</span>
               </div>
-              <div class="space-y-1">
-                <p class="text-[11px] font-mono-tabular font-semibold text-emerald-300">AWAITING_BASE64_SCREEN</p>
-                <p class="text-[10px] sm:text-[11px] text-slate-400 leading-relaxed">
-                  First tap <span class="font-mono-tabular text-cyan-300">1. Allow</span> then <span class="font-mono-tabular text-emerald-300">2. Start</span> to cast <span class="font-mono-tabular text-emerald-400 break-all">${esc(devicePath(state.activeUid, 'screen'))}</span>.
-                </p>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  id="btn-cast-allow"
+                  data-cast-step="allow"
+                  class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
+                    allowed
+                      ? 'bg-blue-600/25 border-blue-400/60 text-sky-200'
+                      : permDenied
+                        ? 'bg-rose-500/15 border-rose-400/50 text-rose-200 hover:bg-rose-500/25'
+                        : 'bg-[#111520] border-blue-500/35 text-sky-300 hover:bg-blue-600/15'
+                  }"
+                >
+                  ${allowed ? '✓ 1. Allow' : permDenied ? '! 1. Allow' : '1. Allow'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-cast-start"
+                  data-cast-step="start"
+                  class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
+                    started
+                      ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
+                      : 'bg-[#111520] border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/15'
+                  }"
+                >
+                  ${streaming ? '● 2. Live' : started ? '▶ 2. Starting' : '2. Start'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-cast-stop"
+                  data-cast-step="stop"
+                  class="py-1.5 px-2 text-[10px] sm:text-[11px] font-mono-tabular font-semibold border rounded-lg cursor-pointer transition-colors ${
+                    stopped
+                      ? 'bg-rose-500/25 border-rose-400/70 text-rose-200'
+                      : 'bg-[#111520] border-rose-500/35 text-rose-300 hover:bg-rose-500/15'
+                  }"
+                >
+                  ${stopped ? '■ 3. Stopped' : '3. Stop'}
+                </button>
+              </div>
+              <div id="remote-screen-perm-strip" class="flex items-center gap-1 flex-wrap text-[9px] sm:text-[10px] font-mono-tabular">
+                ${buildLiveScreenPermStripHtml()}
               </div>
             </div>
-          `}
-          <div id="remote-screen-dot-layer" class="absolute inset-0 pointer-events-none overflow-hidden">
-            ${state.swipeTrail ? buildSwipeTrailMarkup(state.swipeTrail) : buildTapDotMarkup(tapMarker)}
+
+            <form
+              id="form-screen-frame-config"
+              class="px-2 py-1.5 md:p-2.5 rounded-xl bg-[#10141f]/95 md:bg-[#111520] border border-slate-800/80 text-[10px] sm:text-[11px] font-mono-tabular space-y-1.5"
+            >
+              <div class="hidden md:flex items-center justify-between text-[10px] font-sans font-semibold uppercase tracking-wider text-slate-400">
+                <span>Stream Quality</span>
+                <span class="font-mono-tabular text-slate-500">50-5000ms · 2-100%</span>
+              </div>
+              <div class="flex items-center justify-between gap-2 md:grid md:grid-cols-[1fr_1fr_auto] md:items-end md:gap-2">
+                <div class="flex items-center gap-1.5 md:block min-w-0">
+                  <label for="input-screen-delay-ms" class="text-slate-400 shrink-0 md:block md:text-[10px] md:mb-1">Delay (ms)</label>
+                  <input
+                    id="input-screen-delay-ms"
+                    name="frameDelayMs"
+                    type="number"
+                    min="50"
+                    max="5000"
+                    step="50"
+                    value="${esc(state.screenFrameDelayMs)}"
+                    title="Frame delay in ms (50-5000)"
+                    class="w-[54px] md:w-full min-w-0 h-6 md:h-7 px-1.5 md:px-2 text-[10px] sm:text-[11px] bg-[#090b10] border border-slate-700/80 focus:border-blue-500 focus:outline-none rounded-md md:rounded-lg text-white"
+                  />
+                </div>
+                <div class="flex items-center gap-1.5 md:block min-w-0">
+                  <label for="input-screen-quality" class="text-slate-400 shrink-0 md:block md:text-[10px] md:mb-1">Qual%</label>
+                  <input
+                    id="input-screen-quality"
+                    name="imageQuality"
+                    type="number"
+                    min="2"
+                    max="100"
+                    step="1"
+                    value="${esc(state.screenImageQuality)}"
+                    title="Image quality 2-100%"
+                    class="w-[46px] md:w-full min-w-0 h-6 md:h-7 px-1.5 md:px-2 text-[10px] sm:text-[11px] bg-[#090b10] border border-slate-700/80 focus:border-blue-500 focus:outline-none rounded-md md:rounded-lg text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="h-6 md:h-7 px-2.5 text-[10px] sm:text-[11px] font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-md md:rounded-lg cursor-pointer shrink-0"
+                >
+                  Apply
+                </button>
+              </div>
+            </form>
           </div>
         </div>
-      </div>
-
-      <div class="shrink-0 px-3 pt-1 pb-2 space-y-1.5">
-        ${isMax ? '' : `
-        <form id="form-screen-send-msg" class="w-full max-w-md mx-auto flex items-center gap-1.5">
-          <input
-            id="input-screen-msg"
-            name="text"
-            type="text"
-            maxlength="500"
-            autocomplete="off"
-            placeholder="Type msg / text for screen..."
-            class="flex-1 min-w-0 h-8 px-2.5 text-xs bg-[#07130e] border border-emerald-500/25 focus:border-emerald-400 focus:outline-none rounded-lg text-white placeholder:text-slate-500"
-          />
-          <button
-            type="submit"
-            class="h-8 px-3 text-[11px] font-mono-tabular font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg cursor-pointer shrink-0"
-          >
-            Send
-          </button>
-          <button
-            type="button"
-            data-screen-key="ENTER"
-            title="Send Enter / Done key"
-            class="h-8 px-2.5 text-[11px] font-mono-tabular font-semibold bg-[#07130e] border border-cyan-500/35 hover:border-cyan-400 text-cyan-300 rounded-lg cursor-pointer shrink-0"
-          >
-            ↵
-          </button>
-        </form>
         `}
-        <div class="w-full max-w-md mx-auto grid grid-cols-5 gap-1">
-          ${GLOBAL_ACTION_COMMANDS.map(
-            (item) => `
-              <button
-                type="button"
-                data-global-cmd="${esc(item.cmd)}"
-                data-global-label="${esc(item.label)}"
-                title="${esc(item.label)} (${esc(item.cmd)})"
-                class="py-1 px-1 text-[9px] sm:text-[10px] leading-tight font-mono-tabular font-medium bg-[#07130e] border border-emerald-500/25 hover:border-emerald-400/60 hover:bg-emerald-500/10 text-slate-200 rounded-lg cursor-pointer truncate"
+
+        <div
+          id="remote-screen-area"
+          class="screen-stage-area relative ${
+            isMax
+              ? 'row-start-1 px-1.5 py-1'
+              : 'row-start-2 md:col-start-1 md:row-start-1 md:row-span-2 px-2 py-1 md:p-3'
+          } w-full h-full min-w-0 min-h-[160px] flex items-center justify-center overflow-hidden"
+        >
+          <div
+            id="remote-screen-stage"
+            class="relative inline-flex items-center justify-center bg-black border border-slate-600/85 ring-1 ring-white/10 rounded-xl overflow-hidden shadow-[0_12px_36px_rgba(0,0,0,0.8)] select-none touch-none cursor-crosshair"
+            title="Tap or drag on the screen to control device"
+          >
+            ${sc?.imageSrc ? `
+              <img
+                id="remote-screen-image"
+                src="${esc(sc.imageSrc)}"
+                alt="Live Android Device Screen"
+                draggable="false"
+                decoding="sync"
+                style="${imgStyle}"
+                class="block w-auto h-auto object-contain pointer-events-none select-none"
+              />
+              <img
+                id="remote-screen-image-next"
+                alt=""
+                aria-hidden="true"
+                draggable="false"
+                decoding="sync"
+                style="opacity:0;visibility:hidden"
+                class="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
+              />
+            ` : `
+              <div
+                id="remote-screen-fallback"
+                style="${fallbackStyle}"
+                class="flex flex-col items-center justify-center p-4 text-center space-y-2.5 bg-[#05070c]"
               >
-                ${esc(item.shortLabel)}
-              </button>
-            `
-          ).join('')}
+                <div class="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/35 text-sky-300 font-mono-tabular font-bold flex items-center justify-center text-xs">
+                  LIVE
+                </div>
+                <div class="space-y-1">
+                  <p class="text-xs font-semibold text-white">Waiting for live screen</p>
+                  <p class="text-[11px] text-slate-400 leading-relaxed">
+                    Tap <span class="font-mono-tabular text-sky-300">1. Allow</span> then <span class="font-mono-tabular text-emerald-300">2. Start</span> to begin casting.
+                  </p>
+                </div>
+              </div>
+            `}
+            <div id="remote-screen-dot-layer" class="absolute inset-0 pointer-events-none overflow-hidden">
+              ${state.swipeTrail ? buildSwipeTrailMarkup(state.swipeTrail) : buildTapDotMarkup(tapMarker)}
+            </div>
+          </div>
+        </div>
+
+        <div class="${
+          isMax
+            ? 'row-start-2 px-2.5 sm:px-3 pt-1 pb-1.5'
+            : 'row-start-3 md:col-start-2 md:row-start-2 md:border-l md:border-slate-800/80 md:bg-[#0b0e16]/90 px-2.5 sm:px-3 pt-1 pb-1.5 md:px-3 md:pt-1 md:pb-3 md:overflow-y-auto phone-scroll'
+        }">
+          <div class="w-full ${isMax ? 'max-w-2xl' : 'max-w-lg md:max-w-none'} mx-auto space-y-1.5 md:space-y-2.5">
+            ${isMax ? '' : `
+            <div class="md:p-2.5 md:rounded-xl md:bg-[#111520] md:border md:border-slate-800/80 space-y-1.5">
+              <p class="hidden md:block text-[10px] font-semibold uppercase tracking-wider text-slate-400">Remote Keyboard</p>
+              <form id="form-screen-send-msg" class="flex items-center gap-1.5">
+                <input
+                  id="input-screen-msg"
+                  name="text"
+                  type="text"
+                  maxlength="500"
+                  autocomplete="off"
+                  placeholder="Type text to send on screen..."
+                  class="flex-1 min-w-0 h-7 sm:h-8 px-2.5 text-xs bg-[#10141f] md:bg-[#090b10] border border-slate-800 focus:border-blue-500 focus:outline-none rounded-lg text-white placeholder:text-slate-500"
+                />
+                <button
+                  type="submit"
+                  class="h-7 sm:h-8 px-3 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer shrink-0"
+                >
+                  Send
+                </button>
+                <button
+                  type="button"
+                  data-screen-key="ENTER"
+                  title="Send Enter / Done key"
+                  class="h-7 sm:h-8 px-2.5 text-xs font-mono-tabular font-semibold bg-[#10141f] md:bg-[#090b10] border border-slate-700 hover:border-blue-500/50 text-sky-300 rounded-lg cursor-pointer shrink-0"
+                >
+                  ↵
+                </button>
+              </form>
+            </div>
+            `}
+            <div class="${isMax ? '' : 'md:p-2.5 md:rounded-xl md:bg-[#111520] md:border md:border-slate-800/80 md:space-y-1.5'}">
+              ${isMax ? '' : `<p class="hidden md:block text-[10px] font-semibold uppercase tracking-wider text-slate-400">Device Keys</p>`}
+              <div class="grid ${isMax ? 'grid-cols-5 sm:grid-cols-10 gap-1' : 'grid-cols-5 md:grid-cols-2 gap-1 md:gap-1.5'}">
+                ${GLOBAL_ACTION_COMMANDS.map(
+                  (item) => `
+                    <button
+                      type="button"
+                      data-global-cmd="${esc(item.cmd)}"
+                      data-global-label="${esc(item.label)}"
+                      title="${esc(item.label)} (${esc(item.cmd)})"
+                      class="py-1.5 px-1.5 ${isMax ? '' : 'md:px-2.5 md:py-2 md:text-left'} text-[9px] sm:text-[10px] ${isMax ? '' : 'md:text-[11px]'} leading-tight font-mono-tabular ${isMax ? '' : 'md:font-sans'} font-medium bg-[#10141f] md:bg-[#0b0e16] border border-slate-800/90 hover:border-blue-500/50 hover:bg-[#171d2c] text-slate-200 rounded-lg cursor-pointer truncate"
+                    >
+                      ${isMax ? esc(item.shortLabel) : `<span class="md:hidden">${esc(item.shortLabel)}</span><span class="hidden md:inline">${esc(item.label)}</span>`}
+                    </button>
+                  `
+                ).join('')}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -3024,178 +3804,137 @@ function renderLiveScreenView() {
 }
 
 function renderCommandsScreen() {
-  const quickPresets = [
-    { cmd: 'UPLOAD_CALLLOG', target: 'calllog', label: 'Upload Call Log', desc: `${state.calllog.length} cached` },
-    { cmd: 'UPLOAD_MESSAGES', target: 'messages', label: 'Upload Messages', desc: `${state.messages.length} cached` },
-    { cmd: 'UPLOAD_CONTACTS', target: 'contacts', label: 'Upload Contacts', desc: `${state.contacts.length} cached` },
-    { cmd: 'UPLOAD_APPS', target: 'apps', label: 'Upload App List', desc: `${state.apps.length} cached` },
-    { cmd: 'UPLOAD_STATUS', target: 'status', label: 'Refresh Status', desc: 'Battery & Online' },
-    { cmd: 'UPLOAD_PERMISSIONS', target: 'permissions', label: 'Check Permissions', desc: `${state.permissions?.grantedCount ?? 0}/${state.permissions?.totalCount ?? 0} granted` },
-    { cmd: 'UPLOAD_ALL', target: 'all', label: 'Upload All Lists', desc: 'Full RTDB sync' },
-    { cmd: 'ALLOW_SCREEN_PERMISSION', target: 'screen', label: '1. Allow Screen Popup', desc: 'Approve cast dialog' },
-    { cmd: 'START_SCREEN_STREAM', target: 'screen', label: '2. Start Screen Cast', desc: 'Begin Base64 stream' },
-    { cmd: 'STOP_SCREEN_STREAM', target: 'screen', label: '3. Stop Screen Cast', desc: 'End Base64 stream' },
+  const deviceLabel = state.status?.deviceName || state.activeUid || 'Device';
+  const navActions = GLOBAL_ACTION_COMMANDS.slice(0, 5);
+  const systemActions = GLOBAL_ACTION_COMMANDS.slice(5);
+
+  const quickActions = [
+    { cmd: 'CAPTURE_SCREEN', target: 'screen', label: 'Capture Screen', desc: 'Instant screenshot' },
+    { cmd: 'UPLOAD_ALL', target: 'all', label: 'Sync All Data', desc: 'Full device snapshot' },
+    { cmd: 'UPLOAD_STATUS', target: 'status', label: 'Refresh Status', desc: 'Battery & network' },
+    { cmd: 'UPLOAD_PERMISSIONS', target: 'permissions', label: 'Permissions', desc: `${state.permissions?.grantedCount ?? 0}/${state.permissions?.totalCount ?? 0} granted` },
+  ];
+
+  const dataSyncPresets = [
+    { cmd: 'UPLOAD_CALLLOG', target: 'calllog', label: 'Call Log', count: `${state.calllog.length} items` },
+    { cmd: 'UPLOAD_MESSAGES', target: 'messages', label: 'Messages', count: `${state.messages.length} items` },
+    { cmd: 'UPLOAD_CONTACTS', target: 'contacts', label: 'Contacts', count: `${state.contacts.length} items` },
+    { cmd: 'UPLOAD_APPS', target: 'apps', label: 'App List', count: `${state.apps.length} items` },
   ];
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
-        <div>
-          <h2 class="text-sm font-bold text-white">List Upload Command Center</h2>
-          <p class="text-[11px] font-mono-tabular text-slate-400">${esc(devicePath(state.activeUid, 'commands'))} · ${state.commands.length}/${MAX_COMMAND_QUEUE} commands (max ${MAX_COMMAND_QUEUE})</p>
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <h2 class="text-sm font-bold text-white truncate">Control Center</h2>
+          <p class="text-[11px] text-slate-400 truncate">${esc(deviceLabel)}</p>
         </div>
-        ${state.commands.length > 0 ? `
-          <button type="button" data-action="clear-all-commands" class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-medium bg-red-950/60 border border-red-500/30 text-red-300 hover:bg-red-900/60 rounded-lg cursor-pointer shrink-0">
-            Clear All
-          </button>
-        ` : ''}
+        <button
+          type="button"
+          data-nav="screen"
+          class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
+        >
+          Live Screen →
+        </button>
       </div>
 
-      <div class="p-4 space-y-4">
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-2.5">
+      <div class="p-4 space-y-3.5">
+        <section class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
           <div class="flex items-center justify-between">
-            <p class="text-xs font-mono-tabular font-semibold text-emerald-300">&gt; QUICK_LIST_UPLOAD_COMMANDS</p>
-            <span class="text-[10px] font-mono-tabular text-slate-400">One-tap RTDB dispatch</span>
+            <p class="text-xs font-semibold text-white">Device Controls</p>
+            <span class="text-[10px] text-slate-400">Navigation & system</span>
           </div>
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            ${quickPresets
+          <div class="space-y-1.5">
+            <p class="text-[10px] font-medium text-slate-400">Navigation</p>
+            <div class="grid grid-cols-5 gap-1.5">
+              ${navActions
+                .map(
+                  (item) => `
+                  <button
+                    type="button"
+                    data-global-cmd="${esc(item.cmd)}"
+                    data-global-label="${esc(item.label)}"
+                    title="${esc(item.label)}"
+                    class="py-2.5 px-1 rounded-xl bg-[#0b0e16] border border-slate-800 hover:border-blue-500/45 hover:bg-[#151a28] text-[11px] font-medium text-slate-100 text-center transition-colors cursor-pointer truncate"
+                  >
+                    ${esc(item.shortLabel)}
+                  </button>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="space-y-1.5 pt-1">
+            <p class="text-[10px] font-medium text-slate-400">System</p>
+            <div class="grid grid-cols-5 gap-1.5">
+              ${systemActions
+                .map(
+                  (item) => `
+                  <button
+                    type="button"
+                    data-global-cmd="${esc(item.cmd)}"
+                    data-global-label="${esc(item.label)}"
+                    title="${esc(item.label)}"
+                    class="py-2.5 px-1 rounded-xl bg-[#0b0e16] border border-slate-800 hover:border-blue-500/45 hover:bg-[#151a28] text-[11px] font-medium text-slate-100 text-center transition-colors cursor-pointer truncate"
+                  >
+                    ${esc(item.shortLabel)}
+                  </button>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+        </section>
+
+        <section class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <p class="text-xs font-semibold text-white">Quick Actions</p>
+            <span class="text-[10px] text-slate-400">Instant device tasks</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            ${quickActions
               .map(
                 (p) => `
                 <button
                   type="button"
                   data-send-upload-cmd="${esc(p.cmd)}"
                   data-upload-target="${esc(p.target)}"
-                  class="p-2.5 rounded-xl bg-[#040a07] border border-emerald-500/25 hover:border-emerald-400/60 hover:bg-emerald-500/10 text-left transition-colors cursor-pointer"
+                  title="${esc(p.label)} (${esc(p.cmd)})"
+                  class="px-3 py-2.5 rounded-xl bg-[#0b0e16] border border-slate-800 hover:border-blue-500/45 hover:bg-[#151a28] text-left transition-colors cursor-pointer"
                 >
-                  <p class="text-xs font-semibold text-emerald-200 truncate">${esc(p.label)}</p>
-                  <p class="text-[10px] font-mono-tabular text-emerald-400/80 truncate mt-0.5">${esc(p.cmd)}</p>
-                  <p class="text-[10px] text-slate-500 truncate mt-0.5">${esc(p.desc)}</p>
+                  <p class="text-xs font-semibold text-slate-100 truncate">${esc(p.label)}</p>
+                  <p class="text-[11px] text-slate-400 truncate mt-0.5">${esc(p.desc)}</p>
                 </button>
               `
               )
               .join('')}
           </div>
-        </div>
+        </section>
 
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-cyan-500/20 space-y-2.5">
+        <section class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
           <div class="flex items-center justify-between">
-            <p class="text-xs font-mono-tabular font-semibold text-cyan-300">&gt; SYSTEM_ACTION_COMMANDS</p>
-            <span class="text-[10px] font-mono-tabular text-slate-400">Accessibility actions</span>
+            <p class="text-xs font-semibold text-white">Data Sync</p>
+            <span class="text-[10px] text-slate-400">Refresh cached lists</span>
           </div>
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            ${GLOBAL_ACTION_COMMANDS.map(
-              (item) => `
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            ${dataSyncPresets
+              .map(
+                (p) => `
                 <button
                   type="button"
-                  data-global-cmd="${esc(item.cmd)}"
-                  data-global-label="${esc(item.label)}"
-                  class="p-2.5 rounded-xl bg-[#040a07] border border-cyan-500/25 hover:border-cyan-400/60 hover:bg-cyan-500/10 text-left transition-colors cursor-pointer"
+                  data-send-upload-cmd="${esc(p.cmd)}"
+                  data-upload-target="${esc(p.target)}"
+                  title="Sync ${esc(p.label)} (${esc(p.cmd)})"
+                  class="px-3 py-2.5 rounded-xl bg-[#0b0e16] border border-slate-800 hover:border-blue-500/45 hover:bg-[#151a28] text-left transition-colors cursor-pointer"
                 >
-                  <p class="text-xs font-semibold text-cyan-200 truncate">${esc(item.label)}</p>
-                  <p class="text-[10px] font-mono-tabular text-cyan-400/80 truncate mt-0.5">${esc(item.cmd)}</p>
+                  <p class="text-xs font-semibold text-slate-100 truncate">${esc(p.label)}</p>
+                  <p class="text-[11px] font-mono-tabular text-sky-400 truncate mt-0.5">${esc(p.count)}</p>
                 </button>
               `
-            ).join('')}
+              )
+              .join('')}
           </div>
-        </div>
-
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-2.5">
-          <p class="text-xs font-mono-tabular font-semibold text-emerald-300">&gt; SEND_CUSTOM_COMMAND</p>
-          <form id="form-send-command" class="space-y-2.5">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div>
-                <label class="block text-[11px] text-slate-400 mb-1">Command Action</label>
-                <input
-                  name="command"
-                  type="text"
-                  maxlength="64"
-                  required
-                  placeholder="e.g. UPLOAD_CALLLOG"
-                  class="w-full h-9 px-2.5 text-xs font-mono-tabular bg-[#040a07] border border-slate-800 rounded-lg text-white"
-                />
-              </div>
-              <div>
-                <label class="block text-[11px] text-slate-400 mb-1">Target List / Node</label>
-                <select name="target" class="w-full h-9 px-2.5 text-xs font-mono-tabular bg-[#040a07] border border-slate-800 rounded-lg text-white">
-                  <option value="all">all</option>
-                  <option value="screen">screen</option>
-                  <option value="permissions">permissions</option>
-                  <option value="calllog">calllog</option>
-                  <option value="messages">messages</option>
-                  <option value="contacts">contacts</option>
-                  <option value="apps">apps</option>
-                  <option value="status">status</option>
-                  <option value="custom">custom</option>
-                </select>
-              </div>
-            </div>
-            <div>
-              <label class="block text-[11px] text-slate-400 mb-1">Payload / Parameters (optional)</label>
-              <input
-                name="payload"
-                type="text"
-                maxlength="500"
-                placeholder='e.g. {"limit":50} or force=true'
-                class="w-full h-9 px-2.5 text-xs font-mono-tabular bg-[#040a07] border border-slate-800 rounded-lg text-white"
-              />
-            </div>
-            <button type="submit" class="w-full h-10 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-mono-tabular font-semibold cursor-pointer">
-              Send Command to RTDB
-            </button>
-          </form>
-        </div>
-
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-2.5">
-          <p class="text-xs font-mono-tabular font-semibold text-emerald-300">&gt; COMMAND_QUEUE (${state.commands.length})</p>
-          ${state.commands.length === 0 ? `
-            <p class="text-xs text-slate-400 py-3 text-center font-mono-tabular">No commands queued under ${esc(devicePath(state.activeUid, 'commands'))}.</p>
-          ` : `
-            <div class="space-y-2">
-              ${state.commands
-                .map((cmd) => {
-                  const badgeCls =
-                    cmd.status === 'executed' || cmd.status === 'done' || cmd.status === 'completed'
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                      : cmd.status === 'failed' || cmd.status === 'error'
-                        ? 'bg-red-500/15 text-red-300 border-red-500/30'
-                        : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-                  const nextStatus = cmd.status === 'pending' ? 'executed' : 'pending';
-                  return `
-                    <div class="p-2.5 rounded-xl bg-[#040a07] border border-emerald-500/15 flex items-start justify-between gap-2">
-                      <div class="min-w-0">
-                        <div class="flex items-center gap-2 flex-wrap">
-                          <span class="text-xs font-mono-tabular font-semibold text-white">${esc(cmd.command)}</span>
-                          <span class="px-1.5 py-0.5 text-[10px] font-mono-tabular rounded border ${badgeCls}">${esc(cmd.status)}</span>
-                          <span class="text-[10px] font-mono-tabular text-slate-400">target:${esc(cmd.target)}</span>
-                        </div>
-                        ${cmd.payload ? `<p class="text-[11px] font-mono-tabular text-slate-400 mt-1 break-all">${esc(cmd.payload)}</p>` : ''}
-                        <p class="text-[10px] font-mono-tabular text-slate-500 mt-1">${esc(cmd.timestampLabel)} · ${esc(cmd.id)}</p>
-                      </div>
-                      <div class="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          data-toggle-cmd-status="${esc(cmd.id)}"
-                          data-next-cmd-status="${esc(nextStatus)}"
-                          class="px-2 py-1 text-[10px] font-mono-tabular rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer"
-                        >
-                          ${cmd.status === 'pending' ? 'Mark Done' : 'Requeue'}
-                        </button>
-                        <button
-                          type="button"
-                          data-delete-cmd="${esc(cmd.id)}"
-                          class="px-2 py-1 text-xs text-slate-400 hover:text-red-400 cursor-pointer"
-                          aria-label="Delete command"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')}
-            </div>
-          `}
-        </div>
+        </section>
       </div>
     </div>
   `;
@@ -3212,31 +3951,31 @@ function renderSettingsScreen() {
   const batt = Math.round(Number(s.batteryLevel) || 0);
 
   return `
-    <div class="min-h-full bg-[#040a07] flex flex-col">
-      <div class="sticky top-0 z-10 bg-[#040a07]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
+    <div class="min-h-full bg-[#090b10] flex flex-col">
+      <div class="sticky top-0 z-10 bg-[#0d111a]/95 backdrop-blur-md px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-bold text-white">Device System &amp; Permissions</h2>
+          <h2 class="text-sm font-bold text-white">System &amp; Permissions</h2>
           <p class="text-[11px] font-mono-tabular text-slate-400">${esc(devicePath(state.activeUid, 'status'))}</p>
         </div>
         <button
           type="button"
           data-send-upload-cmd="UPLOAD_STATUS"
           data-upload-target="status"
-          class="px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+          class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
         >
-          ↑ Sync Status Cmd
+          ↻ Sync Status
         </button>
       </div>
 
       <div class="p-4 space-y-4">
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 flex items-center justify-between gap-2">
+        <div class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 flex items-center justify-between gap-2">
           <div class="min-w-0">
             <p class="text-xs font-semibold text-white truncate">${esc(s.deviceName)} · ${esc(s.model)}</p>
             <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">
               ${esc(s.osVersion)} · Last Seen: ${s.lastSeen ? esc(new Date(Number(s.lastSeen)).toLocaleString()) : '—'}
             </p>
           </div>
-          <span class="px-2.5 py-1 rounded-lg text-[11px] font-mono-tabular font-semibold shrink-0 ${s.online ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300' : 'bg-slate-800 text-slate-300'}">
+          <span class="px-2.5 py-1 rounded-lg text-[11px] font-mono-tabular font-semibold shrink-0 ${s.online ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300' : 'bg-[#0b0e16] border border-slate-800 text-slate-400'}">
             ${s.online ? '● Online' : '○ Offline'}
           </span>
         </div>
@@ -3248,21 +3987,21 @@ function renderSettingsScreen() {
           const denied = perms?.deniedCount ?? 0;
           const total = perms?.totalCount ?? 0;
           return `
-            <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-2.5">
+            <div class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
                   <p class="text-xs font-semibold text-white">Permissions Status</p>
                   <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">
-                    ${granted}/${total} Granted${denied > 0 ? ` · <span class="text-red-300">${denied} Denied</span>` : ''}${!perms?.hasSource ? ' · Waiting device report' : ''}
+                    ${granted}/${total} Granted${denied > 0 ? ` · <span class="text-rose-400">${denied} Denied</span>` : ''}${!perms?.hasSource ? ' · Waiting device report' : ''}
                   </p>
                 </div>
                 <button
                   type="button"
                   data-send-upload-cmd="UPLOAD_PERMISSIONS"
                   data-upload-target="permissions"
-                  class="px-2.5 py-1.5 text-[10px] font-mono-tabular font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 rounded-lg cursor-pointer shrink-0"
+                  class="px-2.5 py-1.5 text-[11px] font-medium bg-blue-600/20 border border-blue-500/35 text-sky-300 hover:bg-blue-600/30 rounded-lg cursor-pointer shrink-0"
                 >
-                  ↑ Refresh Perms
+                  ↻ Refresh
                 </button>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -3273,16 +4012,16 @@ function renderSettingsScreen() {
                       p.state === 'granted'
                         ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                         : p.state === 'denied'
-                          ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                          : 'bg-slate-900 border-slate-700 text-slate-400';
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                          : 'bg-[#0b0e16] border-slate-700 text-slate-400';
                     const dotCls =
                       p.state === 'granted'
                         ? 'bg-emerald-400'
                         : p.state === 'denied'
-                          ? 'bg-red-400'
+                          ? 'bg-rose-400'
                           : 'bg-slate-500';
                     return `
-                      <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#040a07] border border-slate-800/90">
+                      <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#0b0e16] border border-slate-800/90">
                         <div class="flex items-center gap-2 min-w-0">
                           <span class="w-2 h-2 rounded-full shrink-0 ${dotCls}"></span>
                           <div class="min-w-0">
@@ -3300,15 +4039,15 @@ function renderSettingsScreen() {
           `;
         })()}
 
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-2.5">
-          <p class="text-xs font-semibold text-white">Live Hardware &amp; Network</p>
+        <div class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-2.5">
+          <p class="text-xs font-semibold text-white">Hardware &amp; Network</p>
           <div class="grid grid-cols-2 gap-2 text-xs">
-            <div class="p-2.5 rounded-xl bg-[#040a07] border border-slate-800">
+            <div class="p-2.5 rounded-xl bg-[#0b0e16] border border-slate-800">
               <p class="text-[10px] font-mono-tabular text-slate-400">BATTERY</p>
               <p class="font-mono-tabular font-bold mt-0.5 ${s.isCharging ? 'text-emerald-400' : batt <= 20 ? 'text-amber-400' : 'text-white'}">${batt}% ${s.isCharging ? '⚡ Charging' : '· Battery'}</p>
               <p class="text-[10px] font-mono-tabular text-slate-500 mt-0.5">${esc(s.temperatureC)}°C</p>
             </div>
-            <div class="p-2.5 rounded-xl bg-[#040a07] border border-slate-800">
+            <div class="p-2.5 rounded-xl bg-[#0b0e16] border border-slate-800">
               <p class="text-[10px] font-mono-tabular text-slate-400">NETWORK</p>
               <p class="font-mono-tabular font-bold text-white mt-0.5">${esc(s.networkType)} (${Number(s.signalStrength) || 0}/4)</p>
               <p class="text-[10px] font-mono-tabular text-slate-400 truncate mt-0.5">${s.wifiConnected ? `Wi-Fi: ${esc(s.wifiName)}` : 'Wi-Fi Off'} · BT ${s.bluetoothOn ? 'On' : 'Off'}</p>
@@ -3316,15 +4055,15 @@ function renderSettingsScreen() {
           </div>
         </div>
 
-        <div class="p-3.5 rounded-2xl bg-[#07130e] border border-emerald-500/20 space-y-3">
-          <p class="text-xs font-semibold text-white">Storage &amp; Memory Usage</p>
+        <div class="p-3.5 rounded-2xl bg-[#111520] border border-slate-800/80 space-y-3">
+          <p class="text-xs font-semibold text-white">Storage &amp; Memory</p>
           <div>
             <div class="flex justify-between text-[11px] text-slate-400 mb-1">
               <span>Internal Storage</span>
               <span class="font-mono-tabular text-slate-200">${esc(s.storageUsedGb)} / ${esc(s.storageTotalGb)} GB (${storagePct}%)</span>
             </div>
-            <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-              <div class="h-full bg-indigo-500" style="width:${storagePct}%"></div>
+            <div class="w-full h-1.5 rounded-full bg-[#090b10] overflow-hidden">
+              <div class="h-full bg-blue-500" style="width:${storagePct}%"></div>
             </div>
           </div>
           <div>
@@ -3332,11 +4071,32 @@ function renderSettingsScreen() {
               <span>System RAM</span>
               <span class="font-mono-tabular text-slate-200">${esc(s.ramUsedGb)} / ${esc(s.ramTotalGb)} GB (${ramPct}%)</span>
             </div>
-            <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-              <div class="h-full bg-cyan-500" style="width:${ramPct}%"></div>
+            <div class="w-full h-1.5 rounded-full bg-[#090b10] overflow-hidden">
+              <div class="h-full bg-sky-400" style="width:${ramPct}%"></div>
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDeviceLoadingView() {
+  const pct = Math.max(0, Math.min(100, Math.round(state.deviceLoadPercent || 0)));
+  return `
+    <div class="h-full min-h-[260px] flex items-center justify-center p-5">
+      <div class="w-full max-w-sm p-5 rounded-2xl bg-[#111520] border border-slate-800/90 shadow-xl space-y-4">
+        <div class="flex items-start justify-between gap-3">
+          <div class="min-w-0">
+            <p class="text-sm font-bold text-white truncate">Loading Device</p>
+            <p class="text-[11px] font-mono-tabular text-slate-400 truncate mt-0.5">/${esc(devicePath(state.activeUid))}</p>
+          </div>
+          <span id="device-load-percent" class="text-xl font-bold font-mono-tabular text-sky-400 shrink-0">${pct}%</span>
+        </div>
+        <div class="w-full h-2.5 rounded-full bg-[#090b10] border border-slate-800/80 overflow-hidden">
+          <div id="device-load-bar" class="h-full bg-blue-500 transition-all duration-150" style="width:${pct}%"></div>
+        </div>
+        <p id="device-load-label" class="text-xs font-mono-tabular text-slate-300 truncate">${esc(state.deviceLoadLabel || 'Connecting to device...')}</p>
       </div>
     </div>
   `;
@@ -3348,6 +4108,21 @@ function renderPhoneScreen() {
 
   const activeId = document.activeElement?.id;
   const activeSelectionStart = document.activeElement?.selectionStart;
+
+  if (state.deviceLoading) {
+    viewport.classList.remove('full-display-active', 'overflow-hidden');
+    viewport.classList.add('overflow-y-auto');
+    if (document.getElementById('device-load-bar')) {
+      updateDeviceLoadingDom();
+    } else {
+      viewport.innerHTML = renderDeviceLoadingView();
+    }
+    return;
+  }
+
+  viewport.classList.toggle('full-display-active', state.screen === 'screen');
+  viewport.classList.toggle('overflow-hidden', state.screen === 'screen');
+  viewport.classList.toggle('overflow-y-auto', state.screen !== 'screen');
 
   if (state.screen === 'home') {
     viewport.innerHTML = renderHomeScreen();
@@ -3373,7 +4148,7 @@ function renderPhoneScreen() {
         void smoothSwapRemoteScreenImage(state.screenData.imageSrc);
       }
       const sub = document.getElementById('remote-screen-subtitle');
-      if (sub) {
+      if (sub && !state.screenStatusFlashTimer) {
         const updatedText = state.screenData?.updatedAt
           ? new Date(Number(state.screenData.updatedAt)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
           : 'Waiting';
@@ -3382,6 +4157,7 @@ function renderPhoneScreen() {
       updateCastFlowButtonsDom();
       syncScreenFrameInputsDom();
       updateAudioButtonDom();
+      syncRemoteScreenAreaBounds();
       if (!state.swipeTrail?.active) {
         if (state.swipeTrail) {
           renderSwipeTrailLayer(state.swipeTrail);
@@ -3392,6 +4168,7 @@ function renderPhoneScreen() {
     } else {
       state.forceScreenRebuild = false;
       viewport.innerHTML = renderLiveScreenView();
+      attachRemoteScreenAreaObserver();
     }
   } else if (state.screen === 'settings') {
     viewport.innerHTML = renderSettingsScreen();
@@ -3423,7 +4200,7 @@ function renderDeviceOverviewAndInspector() {
   document.querySelectorAll('.inspector-tab').forEach((btn) => {
     const active = btn.getAttribute('data-inspector-tab') === tab;
     btn.className = `inspector-tab px-3 py-1.5 text-xs font-mono-tabular font-medium rounded-md whitespace-nowrap cursor-pointer ${
-      active ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400 hover:text-emerald-300'
+      active ? 'bg-blue-600/20 text-sky-300' : 'text-slate-400 hover:text-sky-300'
     }`;
   });
 
@@ -3514,17 +4291,91 @@ function renderAll() {
 function wireStaticListeners() {
   document.getElementById('btn-dismiss-error')?.addEventListener('click', hideErrorBanner);
 
+  // Passcode Lock Screen & Lock Button
+  const lockViewEl = document.getElementById('app-lock-view');
+  const lockFormEl = document.getElementById('form-app-unlock');
+  const lockInputEl = document.getElementById('input-app-password');
+  const lockErrorEl = document.getElementById('app-lock-error');
+
+  lockFormEl?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    attemptUnlockApp(lockInputEl?.value || '');
+  });
+
+  lockInputEl?.addEventListener('input', () => {
+    if (lockErrorEl) lockErrorEl.classList.add('hidden');
+    if (String(lockInputEl.value || '').trim() === APP_PASSCODE) {
+      attemptUnlockApp(lockInputEl.value);
+    }
+  });
+
+  lockViewEl?.addEventListener('click', (e) => {
+    const digitBtn = e.target.closest('[data-pin-digit]');
+    if (digitBtn && lockInputEl) {
+      if (lockErrorEl) lockErrorEl.classList.add('hidden');
+      const digit = digitBtn.getAttribute('data-pin-digit') || '';
+      if (lockInputEl.value.length < 16) {
+        lockInputEl.value += digit;
+      }
+      if (lockInputEl.value === APP_PASSCODE) {
+        attemptUnlockApp(lockInputEl.value);
+      }
+      return;
+    }
+
+    const actionBtn = e.target.closest('[data-pin-action]');
+    if (actionBtn && lockInputEl) {
+      if (lockErrorEl) lockErrorEl.classList.add('hidden');
+      const act = actionBtn.getAttribute('data-pin-action');
+      if (act === 'clear') {
+        lockInputEl.value = '';
+      } else if (act === 'backspace') {
+        lockInputEl.value = lockInputEl.value.slice(0, -1);
+      }
+      lockInputEl.focus();
+    }
+  });
+
+  document.getElementById('btn-lock-app')?.addEventListener('click', lockAppSession);
+  document.getElementById('btn-refresh-devices')?.addEventListener('click', () => {
+    void bootRtdbDirectory();
+  });
   document.getElementById('btn-brand-home')?.addEventListener('click', returnToUidList);
   document.getElementById('btn-back-to-uid-list')?.addEventListener('click', (e) => {
     e.stopPropagation();
     returnToUidList();
   });
 
-  // Clickable Device UID List delegation (Stage 1 -> Stage 2)
+  // Clickable Device UID List delegation (Stage 1 -> Stage 2 + Delete)
   document.getElementById('device-uid-list')?.addEventListener('click', (e) => {
+    const confirmDeleteBtn = e.target.closest('[data-confirm-delete-uid]');
+    if (confirmDeleteBtn) {
+      const uid = confirmDeleteBtn.getAttribute('data-confirm-delete-uid');
+      if (uid) void deleteDeviceFromRtdb(uid);
+      return;
+    }
+
+    const cancelDeleteBtn = e.target.closest('[data-cancel-delete-uid]');
+    if (cancelDeleteBtn) {
+      state.confirmDeleteUid = '';
+      renderDeviceUidList();
+      return;
+    }
+
+    const deleteBtn = e.target.closest('[data-delete-uid]');
+    if (deleteBtn) {
+      const uid = deleteBtn.getAttribute('data-delete-uid');
+      if (uid) {
+        state.confirmDeleteUid = uid;
+        renderDeviceUidList();
+      }
+      return;
+    }
+
     const rowBtn = e.target.closest('[data-select-uid]');
     if (!rowBtn) return;
     const uid = rowBtn.getAttribute('data-select-uid');
+    state.confirmDeleteUid = '';
     if (uid) selectDeviceUid(uid);
   });
 
@@ -3554,9 +4405,6 @@ function wireStaticListeners() {
     renderPhoneStatusBarAndShade();
   });
 
-  document.getElementById('shade-open-settings')?.addEventListener('click', () => {
-    navigateTo('settings');
-  });
   document.getElementById('shade-open-system')?.addEventListener('click', () => {
     navigateTo('settings');
   });
@@ -3615,25 +4463,11 @@ function wireStaticListeners() {
         state.activeThreadPhone = null;
         return renderPhoneScreen();
       }
-      if (action === 'clear-all-commands') {
-        return clearAllCommands();
-      }
 
       const uploadCmd = target.getAttribute('data-send-upload-cmd');
       if (uploadCmd) {
         const uploadTarget = target.getAttribute('data-upload-target') || 'all';
         return sendDeviceCommand({ command: uploadCmd, target: uploadTarget });
-      }
-
-      const toggleCmdId = target.getAttribute('data-toggle-cmd-status');
-      if (toggleCmdId) {
-        const nextStatus = target.getAttribute('data-next-cmd-status') || 'executed';
-        return updateCommandStatus(toggleCmdId, nextStatus);
-      }
-
-      const deleteCmdId = target.getAttribute('data-delete-cmd');
-      if (deleteCmdId) {
-        return deleteCommandEntry(deleteCmdId);
       }
 
       const castStep = target.getAttribute('data-cast-step');
@@ -3644,13 +4478,6 @@ function wireStaticListeners() {
       const screenSize = target.getAttribute('data-screen-size');
       if (screenSize) {
         state.screenSizeMode = screenSize === 'mini' || screenSize === 'max' ? screenSize : 'normal';
-        state.forceScreenRebuild = true;
-        return renderPhoneScreen();
-      }
-
-      const screenMode = target.getAttribute('data-screen-mode');
-      if (screenMode) {
-        state.screenControlMode = screenMode === 'swipe' ? 'swipe' : 'tap';
         state.forceScreenRebuild = true;
         return renderPhoneScreen();
       }
@@ -3679,13 +4506,6 @@ function wireStaticListeners() {
             appId: a.id,
           });
         }
-      }
-
-      const launchApp = target.getAttribute('data-launch-app');
-      if (launchApp) {
-        const launchPkg = target.getAttribute('data-launch-pkg') || '';
-        const launchId = target.getAttribute('data-launch-id') || '';
-        return launchAppByName(launchApp, launchPkg, launchId);
       }
 
       const phoneTab = target.getAttribute('data-phone-tab');
@@ -3727,7 +4547,7 @@ function wireStaticListeners() {
       const dx = ev.clientX - start.clientX;
       const dy = ev.clientY - start.clientY;
       const dist = Math.hypot(dx, dy);
-      if (dist < 8 && state.screenControlMode !== 'swipe') return;
+      if (dist < 8) return;
 
       const rect = start.rect;
       const clamp01 = (v) => Math.max(0, Math.min(1, v));
@@ -3842,7 +4662,7 @@ function wireStaticListeners() {
       const dy = e.clientY - start.clientY;
       const dist = Math.hypot(dx, dy);
 
-      if (state.screenControlMode === 'swipe' || dist > 12) {
+      if (dist > 12) {
         const elapsedMs = Date.now() - start.at;
         const durationMs = Math.max(110, Math.min(420, elapsedMs));
         void sendScreenTapControl({
@@ -3906,15 +4726,7 @@ function wireStaticListeners() {
     viewport.addEventListener('submit', async (e) => {
       e.preventDefault();
       const form = e.target;
-      if (form.id === 'form-send-command') {
-        const data = new FormData(form);
-        await sendDeviceCommand({
-          command: data.get('command'),
-          target: data.get('target'),
-          payload: data.get('payload'),
-        });
-        form.reset();
-      } else if (form.id === 'form-screen-send-msg') {
+      if (form.id === 'form-screen-send-msg') {
         const input = document.getElementById('input-screen-msg');
         const textVal = cleanText(input?.value || '', 500);
         if (!textVal) return;
@@ -3946,7 +4758,7 @@ function wireStaticListeners() {
   }
 }
 
-// --- Boot: Stage 1 (Device UID List First via Realtime Database) ---
+// --- Boot: Lock screen gate first (unlocks RTDB on passcode 2580) ---
 wireStaticListeners();
 updateClocks();
-bootRtdbDirectory();
+renderViewStage();
